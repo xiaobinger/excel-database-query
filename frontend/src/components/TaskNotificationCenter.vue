@@ -78,6 +78,7 @@ function statusIcon(s) {
     cancelled: 'fa-ban',
     manual_cancelled: 'fa-hand',
     timeout: 'fa-clock',
+    skipped: 'fa-forward',
   }
   return map[s] || 'fa-circle-info'
 }

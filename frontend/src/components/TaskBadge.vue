@@ -96,12 +96,14 @@ function statusIcon(s) {
     cancelled: 'fa-ban',
     manual_cancelled: 'fa-hand',
     timeout: 'fa-clock',
+    skipped: 'fa-forward',
   }
   return map[s] || 'fa-circle'
 }
 function progressColor(s) {
   if (s === 'failed' || s === 'cancelled' || s === 'timeout') return '#f56c6c'
   if (s === 'completed') return '#67c23a'
+  if (s === 'skipped') return '#e6a23c'
   return 'var(--primary-color, #409eff)'
 }
 

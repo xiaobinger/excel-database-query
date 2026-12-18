@@ -18,7 +18,7 @@ from flask import current_app
 from app import db
 from app.models.system_task import SystemTask, SystemTaskBatch, SystemTaskExecution
 from app.models.script import Script
-from app.services.system_task_service import SystemTaskService
+from app.services.system_task_service import ParamSourceConditionNotMet, SystemTaskService
 from app.utils.excel_writer import ExcelWriter
 
 logger = logging.getLogger(__name__)
@@ -207,7 +207,12 @@ class SystemTaskBatchService:
                         for col in input_columns:
                             output[col] = SystemTaskBatchService._to_cell_value(row.get(col, ''))
                         output.update(renamed)
-                        output[status_column] = '成功' if success else '失败'
+                        if success:
+                            output[status_column] = '成功'
+                        elif result_data.get('skipped'):
+                            output[status_column] = '跳过'
+                        else:
+                            output[status_column] = '失败'
                         output[error_column] = error or ''
                         output_rows.append(output)
 
@@ -381,6 +386,13 @@ class SystemTaskBatchService:
                 'command': command,
                 'timeout': int(prepared['timeout'] or 30),
             }, ''
+        except ParamSourceConditionNotMet as exc:
+            error = exc.reason
+            db.session.rollback()
+            execution = db.session.get(SystemTaskExecution, execution_db_id)
+            if execution:
+                SystemTaskService._mark_execution_skipped(execution, exc.reason, exc.meta)
+            return None, error
         except Exception as exc:
             error = str(exc)
             db.session.rollback()

@@ -47,6 +47,7 @@ class SystemTask(db.Model):
     param_source_script_id = db.Column(db.Integer, db.ForeignKey('scripts.id'), nullable=True, comment='参数来源SQL脚本ID')
     param_source_db_id = db.Column(db.Integer, db.ForeignKey('database_connections.id'), nullable=True, comment='参数来源脚本执行数据库ID')
     param_source_api_task_id = db.Column(db.Integer, db.ForeignKey('system_tasks.id'), nullable=True, comment='参数来源API系统任务ID')
+    param_source_condition = db.Column(db.Text, comment='依赖API任务响应满足条件时才继续执行当前任务（留空不限制）')
     param_source_param_mapping = db.Column(db.Text, comment='来源输出字段到任务参数的映射(JSON)')
 
     # AI execution notes: key points sent to AI when task is triggered via AI chat
@@ -173,6 +174,7 @@ class SystemTask(db.Model):
             'param_source_script_id': self.param_source_script_id,
             'param_source_db_id': self.param_source_db_id,
             'param_source_api_task_id': self.param_source_api_task_id,
+            'param_source_condition': self.param_source_condition or '',
             'param_source_param_mapping': self.get_param_source_param_mapping(),
             'ai_notes': self.ai_notes or '',
             'sign_enabled': self.sign_enabled,
@@ -196,7 +198,7 @@ class SystemTaskExecution(db.Model):
     id = db.Column(db.Integer, primary_key=True, autoincrement=True)
     execution_id = db.Column(db.String(64), nullable=False, unique=True, comment='执行ID')
     system_task_id = db.Column(db.Integer, db.ForeignKey('system_tasks.id'), comment='关联系统任务')
-    status = db.Column(db.String(20), default='pending', comment='状态: pending/running/completed/failed/cancelled')
+    status = db.Column(db.String(20), default='pending', comment='状态: pending/running/completed/failed/cancelled/skipped')
     task_type = db.Column(db.String(20), comment='任务类型: sql/api')
     params_values = db.Column(db.Text, comment='执行参数值(JSON)')
     result_data = db.Column(db.Text, comment='执行结果(JSON)')

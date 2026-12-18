@@ -21,6 +21,10 @@ from app.models.system_task import SystemTask, SystemTaskExecution
 from app.utils.db_connector import DatabaseConnector
 from app.utils.helpers import beijing_isoformat
 from app.utils.placeholder_functions import render_placeholder_text
+from app.utils.response_condition import (
+    describe_condition_fields,
+    evaluate_condition,
+)
 from app.utils.sql_validator import SQLValidator
 
 logger = logging.getLogger(__name__)
@@ -34,6 +38,15 @@ _execution_cancel_events = {}  # execution_id -> threading.Event
 _bastion_menu_cache = {}
 _bastion_menu_lock = threading.Lock()
 _BASTION_MENU_CACHE_TTL = 600
+
+
+class ParamSourceConditionNotMet(Exception):
+    """依赖API任务响应不满足继续执行条件，当前任务应标记为跳过"""
+
+    def __init__(self, reason: str, meta: dict = None):
+        super().__init__(reason)
+        self.reason = reason
+        self.meta = meta or {}
 
 
 def update_execution_progress(execution_id: str, progress: int, log_message: str = None, level: str = 'info'):
@@ -343,6 +356,87 @@ class SystemTaskService:
         return True
 
     @staticmethod
+    def _collect_template_param_names(text: str) -> set:
+        """提取文本中 {{...}} 占位符表达式引用到的参数名（含函数表达式中的变量）"""
+        names = set()
+        if not text:
+            return names
+        for expr in re.findall(r'\{\{([^{}]+)\}\}', str(text)):
+            for ident in re.findall(r'[A-Za-z_][\w\-]*', expr):
+                names.add(ident)
+        return names
+
+    @staticmethod
+    def _build_api_source_input_params(source_task: SystemTask,
+                                       params_values: Dict[str, Any]) -> Dict[str, Any]:
+        """构造传给依赖API任务的输入参数
+
+        依赖任务只接收它自己声明的参数（参数配置）以及请求模板/参数来源脚本中引用的参数，
+        同名从当前任务参数中取值传递，避免把当前任务无关参数附加到依赖API请求上。
+        """
+        if not params_values:
+            return {}
+
+        declared = set()
+        get_params_config = getattr(source_task, 'get_params_config', None)
+        if callable(get_params_config):
+            for p in get_params_config() or []:
+                if isinstance(p, dict) and (p.get('name') or '').strip():
+                    declared.add(str(p.get('name')).strip())
+
+        texts = [
+            getattr(source_task, 'api_url', None) or '',
+            getattr(source_task, 'api_body', None) or '',
+            getattr(source_task, 'sign_key', None) or '',
+            getattr(source_task, 'script_path', None) or '',
+        ]
+        get_headers = getattr(source_task, 'get_api_headers', None)
+        if callable(get_headers):
+            for key, val in (get_headers() or {}).items():
+                texts.append(str(key or ''))
+                texts.append(str(val or ''))
+        get_body_params = getattr(source_task, 'get_api_body_params', None)
+        if callable(get_body_params):
+            for item in get_body_params() or []:
+                if isinstance(item, dict):
+                    texts.append(str(item.get('key') or ''))
+                    texts.append(str(item.get('value') or ''))
+        get_script_env = getattr(source_task, 'get_script_env', None)
+        if callable(get_script_env):
+            for key, val in (get_script_env() or {}).items():
+                texts.append(str(key or ''))
+                texts.append(str(val or ''))
+
+        # 依赖任务自身若配置了 SQL 参数来源脚本，其 SQL 中引用的参数也需要传入
+        if getattr(source_task, 'param_source_enabled', False) and getattr(source_task, 'param_source_script_id', None):
+            try:
+                ps_script = Script.query.get(source_task.param_source_script_id)
+                if ps_script and ps_script.sql_text:
+                    texts.append(ps_script.sql_text)
+                    declared.update(re.findall(r'(?<!:):([A-Za-z_]\w*)', ps_script.sql_text))
+            except Exception:
+                logger.debug('读取依赖API任务参数来源脚本失败，跳过占位符扫描', exc_info=True)
+
+        referenced = SystemTaskService._collect_template_param_names('\n'.join(texts))
+        allowed = declared | referenced
+        return {k: v for k, v in params_values.items() if k in allowed}
+
+    @staticmethod
+    def _mark_execution_skipped(execution: SystemTaskExecution, reason: str, meta: dict = None):
+        """将当前执行记录标记为已跳过，并记录跳过原因"""
+        execution.status = 'skipped'
+        execution.progress = 100
+        execution.completed_at = datetime.utcnow()
+        execution.error_message = reason
+        result_data = {'skipped': True, 'skip_reason': reason}
+        if meta:
+            result_data.update(meta)
+        execution.set_result_data(result_data)
+        execution.add_log(f'任务已跳过: {reason}', 'warning')
+        db.session.commit()
+        update_execution_progress(execution.execution_id, 100, f'任务已跳过: {reason}', 'warning')
+
+    @staticmethod
     def _resolve_param_source_from_api(execution: SystemTaskExecution, system_task: SystemTask,
                                        params_values: Dict[str, Any],
                                        visited_task_ids: set = None) -> Dict[str, Any]:
@@ -365,7 +459,11 @@ class SystemTaskService:
         if not source_task.is_enabled:
             raise ValueError(f'参数来源API任务已禁用: {source_task.name}')
 
-        execution.add_log(f'开始执行参数来源API任务[{source_task.name}]，获取动态参数')
+        source_input_params = SystemTaskService._build_api_source_input_params(source_task, params_values)
+        execution.add_log(
+            f'开始执行参数来源API任务[{source_task.name}]，获取动态参数'
+            + (f'（传入参数: {", ".join(source_input_params.keys())}）' if source_input_params else '（不传参数）')
+        )
         db.session.commit()
 
         source_execution = SystemTaskExecution(
@@ -376,7 +474,7 @@ class SystemTaskService:
             created_by=execution.created_by,
             started_at=datetime.utcnow(),
         )
-        source_execution.set_params_values(params_values)
+        source_execution.set_params_values(source_input_params)
         source_execution.add_log(f'作为参数来源任务执行: {source_task.name}')
         db.session.add(source_execution)
         db.session.commit()
@@ -384,7 +482,7 @@ class SystemTaskService:
         try:
             SystemTaskService._execute_api(
                 source_execution, source_task,
-                dict(params_values) if params_values else {},
+                source_input_params,
                 visited_task_ids=visited,
             )
         except Exception as exc:
@@ -398,6 +496,18 @@ class SystemTaskService:
                 db.session.rollback()
             raise ValueError(f'参数来源API任务[{source_task.name}]执行失败: {str(exc)}')
 
+        if getattr(source_execution, 'status', None) == 'skipped':
+            skip_reason = source_execution.error_message or '依赖API任务已跳过'
+            reason = f'依赖API任务[{source_task.name}]已跳过: {skip_reason}'
+            execution.add_log(f'条件判断未通过，跳过当前任务: {reason}', 'warning')
+            db.session.commit()
+            raise ParamSourceConditionNotMet(reason, meta={
+                'source_task_id': source_task.id,
+                'source_task_name': source_task.name,
+                'source_skipped': True,
+                'source_skip_reason': skip_reason,
+            })
+
         source_result = source_execution.get_result_data() or {}
         if not source_result.get('success'):
             err = source_execution.error_message or source_result.get('mapping_info') or 'API返回失败'
@@ -408,6 +518,35 @@ class SystemTaskService:
         if response_data is None:
             raise ValueError(f'参数来源API任务[{source_task.name}]无响应数据')
         execution.add_log(f'参数来源API任务[{source_task.name}]执行成功，状态码: {source_result.get("status_code")}')
+
+        # 响应条件判断：不满足时当前任务标记为跳过并给出原因
+        condition = (getattr(system_task, 'param_source_condition', None) or '').strip()
+        if condition:
+            if isinstance(response_data, dict):
+                condition_ctx = dict(response_data)
+            else:
+                condition_ctx = {'response': response_data}
+            if 'status_code' not in condition_ctx:
+                condition_ctx['status_code'] = source_result.get('status_code')
+            try:
+                passed = evaluate_condition(condition, condition_ctx)
+            except Exception as exc:
+                raise ValueError(f'参数来源条件表达式执行失败: {exc}')
+            if not passed:
+                field_desc = describe_condition_fields(condition, condition_ctx)
+                reason = f'依赖API任务[{source_task.name}]的响应不满足继续执行条件: {condition}'
+                if field_desc:
+                    reason += f'（当前值: {field_desc}）'
+                execution.add_log(f'条件判断未通过，跳过当前任务: {reason}', 'warning')
+                db.session.commit()
+                raise ParamSourceConditionNotMet(reason, meta={
+                    'condition': condition,
+                    'condition_fields': field_desc,
+                    'source_task_id': source_task.id,
+                    'source_task_name': source_task.name,
+                    'status_code': source_result.get('status_code'),
+                })
+            execution.add_log(f'响应条件判断通过: {condition}')
 
         param_mapping = system_task.get_param_source_param_mapping()
         merged = dict(params_values) if params_values else {}
@@ -826,9 +965,13 @@ class SystemTaskService:
         if not system_task.api_url:
             raise ValueError('API地址未配置')
 
-        params_values = SystemTaskService._resolve_runtime_params(
-            execution, system_task, params_values, visited_task_ids
-        )
+        try:
+            params_values = SystemTaskService._resolve_runtime_params(
+                execution, system_task, params_values, visited_task_ids
+            )
+        except ParamSourceConditionNotMet as exc:
+            SystemTaskService._mark_execution_skipped(execution, exc.reason, exc.meta)
+            return
         execution.progress = 15
         db.session.commit()
         update_execution_progress(execution_id, 15, '参数已就绪，准备API请求')
@@ -2257,8 +2400,20 @@ class SystemTaskService:
         db.session.add(execution)
         db.session.commit()
 
-        # 解析参数来源脚本
-        params_values = SystemTaskService._resolve_runtime_params(execution, system_task, params_values)
+        # 解析参数来源（SQL脚本 / API任务），条件不满足时当前任务标记为跳过
+        try:
+            params_values = SystemTaskService._resolve_runtime_params(execution, system_task, params_values)
+        except ParamSourceConditionNotMet as exc:
+            SystemTaskService._mark_execution_skipped(execution, exc.reason, exc.meta)
+            return {
+                'success': False,
+                'skipped': True,
+                'skip_reason': exc.reason,
+                'error': exc.reason,
+                'message': exc.reason,
+                'auto_executed': True,
+                'execution_id': execution_id,
+            }
 
         url = (system_task.api_url or '').strip()
         method = (system_task.api_method or 'POST').upper()

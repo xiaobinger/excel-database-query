@@ -1148,7 +1148,7 @@ def _execute_pending_action_async(ticket_id, app):
                     execution = SystemTaskExecution.query.filter_by(execution_id=execution.execution_id).first()
                     if not execution:
                         break
-                    if execution.status in ('completed', 'failed', 'cancelled'):
+                    if execution.status in ('completed', 'failed', 'cancelled', 'skipped'):
                         break
                     time.sleep(2)
                     waited += 2
@@ -1171,6 +1171,9 @@ def _execute_pending_action_async(ticket_id, app):
                         elif result_data.get('message'):
                             task_summary = f'SQL系统任务执行成功：{result_data["message"]}'
                     results.append(f'✅ 第{idx}个任务「{task_name}」成功：{task_summary}（执行ID: {execution.execution_id[:8]}...）')
+                elif execution.status == 'skipped':
+                    skip_reason = execution.error_message or '条件不满足，已跳过'
+                    results.append(f'⏭️ 第{idx}个任务「{task_name}」已跳过：{skip_reason}')
                 else:
                     error_msg = execution.error_message or '执行失败'
                     results.append(f'❌ 第{idx}个任务「{task_name}」失败：{error_msg}')

@@ -22,7 +22,7 @@ task_bp = Blueprint('task', __name__, url_prefix='/api/tasks')
 # 视为"进行中"的状态
 ACTIVE_STATUSES = ('pending', 'running')
 # 视为"已完成"的终态
-TERMINAL_STATUSES = ('completed', 'failed', 'cancelled', 'manual_cancelled', 'timeout')
+TERMINAL_STATUSES = ('completed', 'failed', 'cancelled', 'manual_cancelled', 'timeout', 'skipped')
 
 
 def _query_task_title(task):

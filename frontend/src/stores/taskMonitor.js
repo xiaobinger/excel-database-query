@@ -52,6 +52,7 @@ export const useTaskMonitorStore = defineStore('taskMonitor', () => {
     cancelled: { label: '已取消', type: 'info', color: '#909399' },
     manual_cancelled: { label: '已终止', type: 'info', color: '#909399' },
     timeout: { label: '超时', type: 'danger', color: '#f56c6c' },
+    skipped: { label: '已跳过', type: 'warning', color: '#e6a23c' },
   }
 
   function getStatusMeta(status) {

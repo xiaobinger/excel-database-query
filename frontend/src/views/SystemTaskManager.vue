@@ -148,14 +148,23 @@
             </el-table-column>
             <el-table-column label="状态" width="100" align="center">
               <template #default="{ row }">
-                <el-tag :type="statusType(row.status)" size="small">
+                <el-tooltip
+                  v-if="row.status === 'skipped'"
+                  :content="(row.result_data && row.result_data.skip_reason) || row.error_message || '条件不满足，已跳过'"
+                  placement="top"
+                >
+                  <el-tag :type="statusType(row.status)" size="small">
+                    {{ statusLabel(row.status) }}
+                  </el-tag>
+                </el-tooltip>
+                <el-tag v-else :type="statusType(row.status)" size="small">
                   {{ statusLabel(row.status) }}
                 </el-tag>
               </template>
             </el-table-column>
             <el-table-column prop="progress" label="进度" width="120">
               <template #default="{ row }">
-                <el-progress :percentage="row.progress" :status="row.status === 'failed' ? 'exception' : ''" />
+                <el-progress :percentage="row.progress" :status="row.status === 'failed' ? 'exception' : row.status === 'skipped' ? 'warning' : ''" />
               </template>
             </el-table-column>
             <el-table-column prop="started_at" label="开始时间" width="170" />
@@ -894,7 +903,22 @@
                   </el-select>
                   <div class="param-source-hint">
                     <i class="fas fa-lightbulb"></i>
-                    执行主任务前会先执行该API任务（可使用相同参数），并以其响应的JSON字段填充任务参数
+                    执行主任务前会先执行该API任务：当前任务执行参数中与来源任务同名的参数会传入来源任务（来源任务只接收其声明的参数以及请求模板/参数来源中引用的参数），随后用来源任务响应的JSON字段填充当前任务参数
+                  </div>
+                </el-form-item>
+
+                <el-form-item label="继续执行条件">
+                  <el-input
+                    v-model="form.param_source_condition"
+                    type="textarea"
+                    :rows="2"
+                    placeholder="例如: code == 0 and data.status == 'SUCCESS'（留空表示不判断，始终继续执行）"
+                  />
+                  <div class="param-source-hint">
+                    <i class="fas fa-info-circle"></i>
+                    基于依赖API任务的响应JSON判断（支持点路径，如 <code v-pre>code</code>、<code v-pre>data.token</code>、<code v-pre>data.list.0.id</code>，也可写 <code v-pre>{{data.status}}</code>）；
+                    支持比较符 <code v-pre>> >= == != &lt; &lt;= contains</code> 与逻辑组合 <code v-pre>and / or</code>（<code v-pre>&& / ||</code>）。
+                    条件不满足时当前任务不会发送请求，执行状态标记为「已跳过」并记录具体原因。
                   </div>
                 </el-form-item>
               </template>
@@ -1250,7 +1274,17 @@
           <span v-else style="color: #c0c4cc">无日志</span>
         </div>
 
-        <div v-if="currentExecution.error_message" class="detail-section">
+        <div v-if="currentExecution.status === 'skipped'" class="detail-section">
+          <div class="detail-section-title" style="color: #e6a23c">跳过原因</div>
+          <el-alert
+            :title="(currentExecution.result_data && currentExecution.result_data.skip_reason) || currentExecution.error_message || '条件不满足，已跳过'"
+            type="warning"
+            :closable="false"
+            show-icon
+          />
+        </div>
+
+        <div v-if="currentExecution.error_message && currentExecution.status !== 'skipped'" class="detail-section">
           <div class="detail-section-title" style="color: #f56c6c">错误信息</div>
           <el-alert :title="currentExecution.error_message" type="error" :closable="false" show-icon />
         </div>
@@ -1671,6 +1705,7 @@ const defaultForm = {
   param_source_script_id: null,
   param_source_db_id: null,
   param_source_api_task_id: null,
+  param_source_condition: '',
   param_source_param_mapping: [],
   sign_enabled: false,
   sign_key: '',
@@ -1952,12 +1987,12 @@ const rules = {
 }
 
 function statusType(status) {
-  const map = { completed: 'success', failed: 'danger', running: 'warning', pending: 'info', cancelled: 'info', manual_cancelled: 'info', timeout: 'info', disconnected: 'danger' }
+  const map = { completed: 'success', failed: 'danger', running: 'warning', pending: 'info', cancelled: 'info', manual_cancelled: 'info', timeout: 'info', disconnected: 'danger', skipped: 'warning' }
   return map[status] || 'info'
 }
 
 function statusLabel(status) {
-  const map = { completed: '成功', failed: '失败', running: '执行中', pending: '等待中', cancelled: '已取消', manual_cancelled: '手动终止', timeout: '连接超时', disconnected: '连接中断' }
+  const map = { completed: '成功', failed: '失败', running: '执行中', pending: '等待中', cancelled: '已取消', manual_cancelled: '手动终止', timeout: '连接超时', disconnected: '连接中断', skipped: '已跳过' }
   return map[status] || status
 }
 
@@ -2162,6 +2197,7 @@ function openDialog(row) {
       param_source_script_id: row.param_source_script_id || null,
       param_source_db_id: row.param_source_db_id || null,
       param_source_api_task_id: row.param_source_api_task_id || null,
+      param_source_condition: row.param_source_condition || '',
       param_source_param_mapping: (row.param_source_param_mapping && Array.isArray(row.param_source_param_mapping))
         ? row.param_source_param_mapping.map(m => ({
             mode: 'direct',
@@ -2264,12 +2300,14 @@ async function handleSubmit() {
       if (form.param_source_enabled) {
         if (payload.param_source_type === 'api') {
           payload.param_source_api_task_id = form.param_source_api_task_id || null
+          payload.param_source_condition = form.param_source_condition || ''
           payload.param_source_script_id = null
           payload.param_source_db_id = null
         } else {
           payload.param_source_script_id = form.param_source_script_id
           payload.param_source_db_id = form.param_source_db_id || null
           payload.param_source_api_task_id = null
+          payload.param_source_condition = ''
         }
         payload.param_source_param_mapping = (form.param_source_param_mapping || [])
           .filter(m => m.source_field && (m.target_param || m.enum_param))
@@ -2534,6 +2572,8 @@ function applyProgressStatus(status) {
     progressStatus.value = 'exception'
   } else if (status === 'completed') {
     progressStatus.value = 'success'
+  } else if (status === 'skipped') {
+    progressStatus.value = 'warning'
   }
 }
 
@@ -2596,6 +2636,14 @@ function connectExecutionStream(executionId) {
         }
       } else if (data.status === 'completed') {
         progressTitle.value = '执行完成'
+      } else if (data.status === 'skipped') {
+        progressTitle.value = '执行已跳过'
+        const skipReason = (data.result_data && data.result_data.skip_reason) || data.error_message || '条件不满足，已跳过'
+        progressLogs.value.push({
+          time: new Date().toLocaleString(),
+          level: 'warning',
+          message: skipReason,
+        })
       } else if (data.status === 'cancelled') {
         progressTitle.value = '执行已取消'
       }

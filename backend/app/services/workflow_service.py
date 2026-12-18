@@ -831,6 +831,8 @@ def _execute_system_task_node(cfg, ctx):
     SystemTaskService.execute_async(execution.execution_id, int(system_task_id), params_values,
                                     database_id=cfg.get('database_id'))
     info = _wait_task(SystemTaskService.get_execution_status, execution.execution_id)
+    if info.get('status') == 'skipped':
+        return {'error': info.get('error_message') or '系统任务已跳过', 'skipped': True}
     if info.get('status') != 'completed':
         return {'error': info.get('error_message') or f'系统任务状态：{info.get("status")}'}
     return {'output': {
@@ -1239,7 +1241,7 @@ def _wait_task(status_fn, task_id, timeout=1800, interval=1.0):
         info = status_fn(task_id)
         if not info:
             raise RuntimeError('子任务记录不存在或已被删除')
-        if info.get('status') in ('completed', 'failed', 'cancelled'):
+        if info.get('status') in ('completed', 'failed', 'cancelled', 'skipped'):
             return info
         time.sleep(interval)
     raise RuntimeError('子任务执行超时')

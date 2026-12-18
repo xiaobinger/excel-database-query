@@ -47,6 +47,11 @@ def _resolve_param_source_payload(data, existing_task=None):
         'param_source_api_task_id',
         existing_task.param_source_api_task_id if existing_task else None,
     )
+    raw_condition = data.get(
+        'param_source_condition',
+        existing_task.param_source_condition if existing_task else '',
+    )
+    condition = (raw_condition or '').strip()
 
     values = {
         'param_source_enabled': bool(enabled),
@@ -54,6 +59,7 @@ def _resolve_param_source_payload(data, existing_task=None):
         'param_source_script_id': script_id or None,
         'param_source_db_id': db_id or None,
         'param_source_api_task_id': api_task_id or None,
+        'param_source_condition': None,
     }
     if not enabled or source_type != 'api':
         return values, None
@@ -93,6 +99,7 @@ def _resolve_param_source_payload(data, existing_task=None):
     values['param_source_api_task_id'] = api_task_id
     values['param_source_script_id'] = None
     values['param_source_db_id'] = None
+    values['param_source_condition'] = condition or None
     return values, None
 
 
@@ -231,6 +238,7 @@ def create_system_task():
         param_source_script_id=param_source_values['param_source_script_id'],
         param_source_db_id=param_source_values['param_source_db_id'],
         param_source_api_task_id=param_source_values['param_source_api_task_id'],
+        param_source_condition=param_source_values['param_source_condition'],
         ai_notes=data.get('ai_notes', ''),
         sign_enabled=data.get('sign_enabled', False),
         sign_key=data.get('sign_key', ''),
@@ -984,7 +992,7 @@ def stream_execution_status(execution_id):
             else:
                 idle_seconds += 1
 
-            if status.get('status') in ('completed', 'failed', 'cancelled'):
+            if status.get('status') in ('completed', 'failed', 'cancelled', 'skipped'):
                 final_data = {
                     'type': 'done',
                     'progress': 100,

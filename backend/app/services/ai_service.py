@@ -2042,7 +2042,12 @@ class AiService:
                     'mapping_info': exec_result.get('mapping_info', ''),
                     'mapping_summary': exec_result.get('mapping_summary', ''),
                     'response_mapping': response_mapping_info,
-                    'confirm_message': f'系统任务「{task.name}」已自动执行完成',
+                    'skipped': exec_result.get('skipped', False),
+                    'skip_reason': exec_result.get('skip_reason', ''),
+                    'confirm_message': (
+                        f'系统任务「{task.name}」已跳过：{exec_result.get("skip_reason", "")}'
+                        if exec_result.get('skipped') else f'系统任务「{task.name}」已自动执行完成'
+                    ),
                 }
                 if exec_result.get('error'):
                     result['error'] = exec_result['error']
