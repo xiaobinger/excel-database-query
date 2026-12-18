@@ -31,6 +31,10 @@ ERROR_COLUMN = '错误信息'
 SSH_CURL_CHUNK_MAX_COMMANDS = 10
 SSH_CURL_CHUNK_MAX_CHARS = 2000
 
+# 当前进程内正在执行的批次ID，用于防止重复续跑与识别进程重启后遗留的“假运行中”批次
+_running_batches = set()
+_running_batches_lock = threading.Lock()
+
 
 class SystemTaskBatchService:
     """系统任务批量执行服务"""
@@ -94,12 +98,43 @@ class SystemTaskBatchService:
 
     @staticmethod
     def execute_async(app, batch_id: str):
+        with _running_batches_lock:
+            if batch_id in _running_batches:
+                return False
+            _running_batches.add(batch_id)
         thread = threading.Thread(
             target=SystemTaskBatchService._execute_batch,
             args=(app, batch_id),
             daemon=True,
         )
-        thread.start()
+        try:
+            thread.start()
+        except Exception:
+            SystemTaskBatchService._release_running(batch_id)
+            raise
+        return True
+
+    @staticmethod
+    def _release_running(batch_id: str):
+        with _running_batches_lock:
+            _running_batches.discard(batch_id)
+
+    @staticmethod
+    def is_batch_running(batch_id: str) -> bool:
+        with _running_batches_lock:
+            return batch_id in _running_batches
+
+    @staticmethod
+    def can_resume(batch: SystemTaskBatch) -> bool:
+        """判断批次是否可以从断点继续执行"""
+        if not batch or batch.status == 'completed':
+            return False
+        if SystemTaskBatchService.is_batch_running(batch.batch_id):
+            return False
+        processed = batch.processed_rows or 0
+        if processed == 0:
+            return True
+        return bool(batch.checkpoint_file and os.path.exists(batch.checkpoint_file))
 
     @staticmethod
     def get_param_configs(system_task: SystemTask) -> List[Dict[str, Any]]:
@@ -110,165 +145,311 @@ class SystemTaskBatchService:
         return system_task.get_params_config() or []
 
     @staticmethod
+    def _get_checkpoint_path(batch: SystemTaskBatch, system_task: SystemTask) -> str:
+        """获取/生成批次的断点文件路径（JSONL）"""
+        if batch.checkpoint_file:
+            return batch.checkpoint_file
+        folder = current_app.config.get('OUTPUT_FOLDER') or current_app.config.get('UPLOAD_FOLDER')
+        if not folder:
+            folder = os.path.join(os.getcwd(), 'outputs')
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(
+            folder,
+            f'system_task_batch_{system_task.id}_{batch.batch_id[:8]}_{batch.batch_id}.jsonl',
+        )
+        batch.checkpoint_file = path
+        return path
+
+    @staticmethod
+    def _append_checkpoint(path: str, payload: Dict[str, Any]):
+        """追加一行断点记录并刷盘，确保异常中断后可恢复该行结果"""
+        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps(payload, ensure_ascii=False, default=str) + '\n')
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+
+    @staticmethod
+    def _load_checkpoint(path: str, resume_from: int, input_columns: List[str],
+                         status_column: str, error_column: str):
+        """读取前 resume_from 行断点，重建已完成的输出行、结果列与成功/失败统计
+
+        读取后会把断点文件截断为前 resume_from 行，避免上次异常遗留的未提交尾行污染续跑。
+        """
+        if not os.path.exists(path):
+            raise ValueError('缺少断点记录文件，无法续跑（可能为旧批次或断点文件已被清理），请重新发起批量执行')
+
+        output_rows: List[Dict[str, Any]] = []
+        result_columns: List[str] = []
+        success_count = 0
+        failure_count = 0
+        kept_lines: List[str] = []
+        loaded = 0
+
+        with open(path, 'r', encoding='utf-8') as f:
+            for lineno, raw_line in enumerate(f, 1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if loaded >= resume_from:
+                    break
+                try:
+                    payload = json.loads(line)
+                except json.JSONDecodeError:
+                    raise ValueError(
+                        f'断点文件第 {lineno} 行损坏，无法续跑（请检查文件是否被手动修改）'
+                    )
+                outputs = payload.get('outputs')
+                if not isinstance(outputs, list):
+                    raise ValueError(f'断点文件第 {lineno} 行格式不正确，无法续跑')
+                for out in outputs:
+                    if not isinstance(out, dict):
+                        continue
+                    output_rows.append(out)
+                    for key in out.keys():
+                        if key in input_columns or key in (status_column, error_column):
+                            continue
+                        if key not in result_columns:
+                            result_columns.append(key)
+                if payload.get('success'):
+                    success_count += 1
+                else:
+                    failure_count += 1
+                loaded += 1
+                kept_lines.append(line + '\n')
+
+        if loaded < resume_from:
+            raise ValueError(
+                f'断点文件不完整（已处理 {resume_from} 行，但断点仅找到 {loaded} 行），无法续跑'
+            )
+
+        # 截断多余未提交的尾行，保证后续追加与 processed_rows 对齐
+        with open(path, 'w', encoding='utf-8') as f:
+            f.writelines(kept_lines)
+            f.flush()
+        return output_rows, result_columns, success_count, failure_count
+
+    @staticmethod
     def _execute_batch(app, batch_id: str):
         with app.app_context():
-            batch = SystemTaskBatch.query.filter_by(batch_id=batch_id).first()
-            if not batch:
-                logger.warning(f'批量执行记录不存在: {batch_id}')
-                return
-
             try:
-                system_task = SystemTask.query.get(batch.system_task_id)
-                if not system_task:
-                    raise ValueError('系统任务不存在')
-
-                batch.status = 'running'
-                batch.started_at = datetime.utcnow()
-                batch.progress = 3
-                batch.add_log('开始批量执行')
-                db.session.commit()
-
-                mapping = batch.get_param_mapping()
-                defaults = batch.get_params_defaults()
-                columns, rows = SystemTaskBatchService.read_table(
-                    batch.input_file, sheet_name=batch.sheet_name
-                )
-
-                missing = [col for col in mapping.values() if col not in columns]
-                if missing:
-                    raise ValueError(f'字段映射的文件列不存在: {", ".join(missing)}')
-
-                rows = [row for row in rows if any(str(row.get(col, '') or '').strip() for col in columns)]
-                total = len(rows)
-                batch.total_rows = total
-                batch.processed_rows = 0
-                batch.success_count = 0
-                batch.failure_count = 0
-                batch.progress = 5
-                batch.add_log(f'参数文件解析完成，共 {total} 行有效数据')
-                db.session.commit()
-
-                if total == 0:
-                    batch.progress = 100
-                    batch.status = 'completed'
-                    batch.completed_at = datetime.utcnow()
-                    batch.error_message = '参数文件中没有有效数据行'
-                    batch.add_log('参数文件中没有有效数据行，未生成结果文件', 'warning')
-                    db.session.commit()
+                batch = SystemTaskBatch.query.filter_by(batch_id=batch_id).first()
+                if not batch:
+                    logger.warning(f'批量执行记录不存在: {batch_id}')
                     return
 
-                param_configs = SystemTaskBatchService.get_param_configs(system_task)
-                input_columns = list(columns)
-                status_column = STATUS_COLUMN if STATUS_COLUMN not in input_columns else f'{STATUS_COLUMN}(系统)'
-                error_column = ERROR_COLUMN if ERROR_COLUMN not in input_columns else f'{ERROR_COLUMN}(系统)'
-                result_columns: List[str] = []
-                output_rows: List[Dict[str, Any]] = []
-                success_count = 0
-                failure_count = 0
+                try:
+                    system_task = SystemTask.query.get(batch.system_task_id)
+                    if not system_task:
+                        raise ValueError('系统任务不存在')
 
-                # 远程 API 任务（配置了跳板机）走「分批打包 curl → 目标机批量执行」模式，
-                # 避免每行都建立一次 SSH 连接；其余任务保持本地逐行执行
-                ssh_api_mode = system_task.task_type == 'api' and bool(system_task.ssh_config_id)
-                if ssh_api_mode:
-                    jump_config, target_config = SystemTaskBatchService._load_ssh_configs(system_task)
-                    batch.add_log(
-                        f'检测到远程API任务，将分批打包curl后经跳板机[{jump_config.name}]'
-                        f'在目标机[{target_config.host}]批量执行'
-                    )
-                    db.session.commit()
-                    result_iter = SystemTaskBatchService._iter_api_ssh_results(
-                        batch, system_task, rows, param_configs, mapping, defaults,
-                        batch.created_by, jump_config, target_config
-                    )
-                else:
-                    result_iter = SystemTaskBatchService._iter_local_results(
-                        system_task, rows, param_configs, mapping, defaults,
-                        batch.database_id, batch.created_by
+                    mapping = batch.get_param_mapping()
+                    defaults = batch.get_params_defaults()
+                    columns, rows = SystemTaskBatchService.read_table(
+                        batch.input_file, sheet_name=batch.sheet_name
                     )
 
-                for index, (row, success, result_data, error) in enumerate(result_iter, 1):
-                    flat_rows = SystemTaskBatchService._flatten_result(
-                        system_task.task_type, result_data
-                    )
-                    if not flat_rows:
-                        flat_rows = [{}]
+                    missing = [col for col in mapping.values() if col not in columns]
+                    if missing:
+                        raise ValueError(f'字段映射的文件列不存在: {", ".join(missing)}')
 
-                    for flat in flat_rows:
-                        renamed: Dict[str, Any] = {}
-                        for key, value in flat.items():
-                            target_key = key
-                            if target_key in input_columns or target_key in (status_column, error_column):
-                                target_key = f'结果.{key}'
-                            renamed[target_key] = SystemTaskBatchService._to_cell_value(value)
-                            if target_key not in result_columns:
-                                result_columns.append(target_key)
-
-                        output = {}
-                        for col in input_columns:
-                            output[col] = SystemTaskBatchService._to_cell_value(row.get(col, ''))
-                        output.update(renamed)
-                        if success:
-                            output[status_column] = '成功'
-                        elif result_data.get('skipped'):
-                            output[status_column] = '跳过'
-                        else:
-                            output[status_column] = '失败'
-                        output[error_column] = error or ''
-                        output_rows.append(output)
-
-                    if success:
-                        success_count += 1
-                    else:
-                        failure_count += 1
-
-                    batch.processed_rows = index
-                    batch.success_count = success_count
-                    batch.failure_count = failure_count
-                    batch.progress = min(95, 5 + int(index * 90 / total))
-                    if index == 1 or index % 10 == 0 or index == total:
-                        batch.add_log(f'已处理 {index}/{total} 行，成功 {success_count}，失败 {failure_count}')
-                    db.session.commit()
-
-                    if not success:
-                        logger.warning(
-                            f'批量执行第 {index} 行失败: task={system_task.id}, error={error}'
+                    rows = [row for row in rows if any(str(row.get(col, '') or '').strip() for col in columns)]
+                    total = len(rows)
+                    resume_from = int(batch.processed_rows or 0)
+                    if resume_from < 0:
+                        resume_from = 0
+                    if resume_from > total:
+                        raise ValueError(
+                            f'断点位置（已处理 {resume_from} 行）超过参数文件有效行数（{total} 行），无法续跑'
                         )
 
-                # 写入汇总结果
-                if output_rows:
-                    output_path = SystemTaskBatchService._write_output(
-                        batch, system_task, input_columns, result_columns,
-                        status_column, error_column, output_rows
-                    )
-                    batch.output_file = output_path
-                    batch.status = 'completed'
-                    batch.add_log(f'结果文件已生成: {os.path.basename(output_path)}')
-                else:
-                    batch.status = 'failed'
-                    batch.error_message = '所有行均未返回可写入的结果'
-                    batch.add_log('所有行均未返回可写入的结果，未生成结果文件', 'warning')
+                    checkpoint_path = SystemTaskBatchService._get_checkpoint_path(batch, system_task)
+                    input_columns = list(columns)
+                    status_column = STATUS_COLUMN if STATUS_COLUMN not in input_columns else f'{STATUS_COLUMN}(系统)'
+                    error_column = ERROR_COLUMN if ERROR_COLUMN not in input_columns else f'{ERROR_COLUMN}(系统)'
+                    result_columns: List[str] = []
+                    output_rows: List[Dict[str, Any]] = []
+                    success_count = 0
+                    failure_count = 0
 
-                batch.progress = 100
-                batch.completed_at = datetime.utcnow()
-                batch.add_log(f'批量执行完成，成功 {success_count} 行，失败 {failure_count} 行')
-                db.session.commit()
+                    if resume_from > 0:
+                        output_rows, result_columns, success_count, failure_count = (
+                            SystemTaskBatchService._load_checkpoint(
+                                checkpoint_path, resume_from, input_columns, status_column, error_column
+                            )
+                        )
+                        batch.add_log(
+                            f'从第 {resume_from + 1} 行继续执行（已完成 {resume_from}/{total} 行，'
+                            f'成功 {success_count}，失败 {failure_count}）'
+                        )
+                        batch.error_message = None
+                        batch.completed_at = None
+                        batch.progress = min(95, 5 + int(resume_from * 90 / total)) if total else 5
+                    else:
+                        # 全新执行：清理可能残留的断点文件
+                        try:
+                            if checkpoint_path and os.path.exists(checkpoint_path):
+                                os.remove(checkpoint_path)
+                        except OSError:
+                            logger.warning(f'清理旧断点文件失败: {checkpoint_path}')
+                        batch.add_log('开始批量执行')
+                        batch.error_message = None
+                        batch.completed_at = None
+                        batch.progress = 5
 
-            except Exception as exc:
-                logger.exception(f'批量执行失败: batch_id={batch_id}')
-                db.session.rollback()
-                try:
-                    batch = SystemTaskBatch.query.filter_by(batch_id=batch_id).first()
-                    if batch:
-                        batch.status = 'failed'
+                    batch.total_rows = total
+                    batch.processed_rows = resume_from
+                    batch.success_count = success_count
+                    batch.failure_count = failure_count
+                    batch.status = 'running'
+                    batch.started_at = batch.started_at or datetime.utcnow()
+                    if resume_from == 0:
+                        batch.add_log(f'参数文件解析完成，共 {total} 行有效数据')
+                    db.session.commit()
+
+                    if total == 0:
                         batch.progress = 100
-                        batch.error_message = str(exc)
+                        batch.status = 'completed'
                         batch.completed_at = datetime.utcnow()
-                        batch.add_log(f'批量执行失败: {exc}', 'error')
+                        batch.error_message = '参数文件中没有有效数据行'
+                        batch.add_log('参数文件中没有有效数据行，未生成结果文件', 'warning')
                         db.session.commit()
-                except Exception:
+                        return
+
+                    param_configs = SystemTaskBatchService.get_param_configs(system_task)
+                    remaining_rows = rows[resume_from:]
+
+                    # 远程 API 任务（配置了跳板机）走「分批打包 curl → 目标机批量执行」模式，
+                    # 避免每行都建立一次 SSH 连接；其余任务保持本地逐行执行
+                    ssh_api_mode = system_task.task_type == 'api' and bool(system_task.ssh_config_id)
+                    if ssh_api_mode:
+                        jump_config, target_config = SystemTaskBatchService._load_ssh_configs(system_task)
+                        batch.add_log(
+                            f'检测到远程API任务，将分批打包curl后经跳板机[{jump_config.name}]'
+                            f'在目标机[{target_config.host}]批量执行'
+                        )
+                        db.session.commit()
+                        result_iter = SystemTaskBatchService._iter_api_ssh_results(
+                            batch, system_task, remaining_rows, param_configs, mapping, defaults,
+                            batch.created_by, jump_config, target_config
+                        )
+                    else:
+                        result_iter = SystemTaskBatchService._iter_local_results(
+                            system_task, remaining_rows, param_configs, mapping, defaults,
+                            batch.database_id, batch.created_by
+                        )
+
+                    for local_index, (row, success, result_data, error) in enumerate(result_iter, 1):
+                        overall_index = resume_from + local_index
+                        flat_rows = SystemTaskBatchService._flatten_result(
+                            system_task.task_type, result_data
+                        )
+                        if not flat_rows:
+                            flat_rows = [{}]
+
+                        shaped_rows: List[Dict[str, Any]] = []
+                        for flat in flat_rows:
+                            renamed: Dict[str, Any] = {}
+                            for key, value in flat.items():
+                                target_key = key
+                                if target_key in input_columns or target_key in (status_column, error_column):
+                                    target_key = f'结果.{key}'
+                                renamed[target_key] = SystemTaskBatchService._to_cell_value(value)
+                                if target_key not in result_columns:
+                                    result_columns.append(target_key)
+
+                            output = {}
+                            for col in input_columns:
+                                output[col] = SystemTaskBatchService._to_cell_value(row.get(col, ''))
+                            output.update(renamed)
+                            if success:
+                                output[status_column] = '成功'
+                            elif result_data.get('skipped'):
+                                output[status_column] = '跳过'
+                            else:
+                                output[status_column] = '失败'
+                            output[error_column] = error or ''
+                            shaped_rows.append(output)
+                        output_rows.extend(shaped_rows)
+
+                        # 先落盘该行输出，再推进 processed_rows；异常中断后可从此行之后继续
+                        SystemTaskBatchService._append_checkpoint(checkpoint_path, {
+                            'index': overall_index,
+                            'success': bool(success),
+                            'outputs': shaped_rows,
+                        })
+
+                        if success:
+                            success_count += 1
+                        else:
+                            failure_count += 1
+
+                        batch.processed_rows = overall_index
+                        batch.success_count = success_count
+                        batch.failure_count = failure_count
+                        batch.progress = min(95, 5 + int(overall_index * 90 / total))
+                        if overall_index == 1 or overall_index % 10 == 0 or overall_index == total:
+                            batch.add_log(f'已处理 {overall_index}/{total} 行，成功 {success_count}，失败 {failure_count}')
+                        db.session.commit()
+
+                        if not success:
+                            logger.warning(
+                                f'批量执行第 {overall_index} 行失败: task={system_task.id}, error={error}'
+                            )
+
+                    # 写入汇总结果
+                    if output_rows:
+                        output_path = SystemTaskBatchService._write_output(
+                            batch, system_task, input_columns, result_columns,
+                            status_column, error_column, output_rows
+                        )
+                        batch.output_file = output_path
+                        batch.status = 'completed'
+                        batch.error_message = None
+                        batch.add_log(f'结果文件已生成: {os.path.basename(output_path)}')
+                        # 成功后清理断点文件，避免残留
+                        try:
+                            if checkpoint_path and os.path.exists(checkpoint_path):
+                                os.remove(checkpoint_path)
+                            batch.checkpoint_file = None
+                        except OSError:
+                            logger.warning(f'清理断点文件失败: {checkpoint_path}')
+                    else:
+                        batch.status = 'failed'
+                        batch.error_message = '所有行均未返回可写入的结果'
+                        batch.add_log('所有行均未返回可写入的结果，未生成结果文件', 'warning')
+
+                    batch.progress = 100
+                    batch.completed_at = datetime.utcnow()
+                    batch.add_log(f'批量执行完成，成功 {success_count} 行，失败 {failure_count} 行')
+                    db.session.commit()
+
+                except Exception as exc:
+                    logger.exception(f'批量执行失败: batch_id={batch_id}')
                     db.session.rollback()
-                    logger.exception('更新批量执行失败状态时出错')
+                    try:
+                        batch = SystemTaskBatch.query.filter_by(batch_id=batch_id).first()
+                        if batch:
+                            processed = batch.processed_rows or 0
+                            total = batch.total_rows or 0
+                            detail = str(exc)
+                            if total and processed < total:
+                                detail = f'第 {processed + 1} 行处理中断: {detail}'
+                            batch.status = 'failed'
+                            # 保留当前进度，便于前端展示中断位置与断点续跑
+                            batch.progress = min(batch.progress or 0, 95)
+                            batch.error_message = detail
+                            batch.completed_at = datetime.utcnow()
+                            batch.add_log(f'批量执行失败: {detail}', 'error')
+                            db.session.commit()
+                    except Exception:
+                        db.session.rollback()
+                        logger.exception('更新批量执行失败状态时出错')
             finally:
+                SystemTaskBatchService._release_running(batch_id)
                 db.session.remove()
 
     # ------------------------------------------------------------------

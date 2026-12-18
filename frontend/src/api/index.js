@@ -301,6 +301,7 @@ const systemTask = {
   uploadBatchFile: (formData) => http.post('/system-tasks/batch/upload', formData, { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 300000 }),
   batchExecute: (id, data) => http.post(`/system-tasks/${id}/batch-execute`, data),
   getBatch: (batchId) => http.get(`/system-tasks/batch/${batchId}`),
+  resumeBatch: (batchId) => http.post(`/system-tasks/batch/${batchId}/resume`),
   streamBatch: (batchId) => {
     const token = localStorage.getItem('token')
     const sep = token ? `?token=${encodeURIComponent(token)}` : ''

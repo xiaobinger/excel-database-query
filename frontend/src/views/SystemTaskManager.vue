@@ -266,7 +266,7 @@
             </el-table-column>
             <el-table-column prop="created_by_name" label="创建人" width="100" />
             <el-table-column prop="created_at" label="创建时间" width="165" />
-            <el-table-column label="操作" width="280" align="center" fixed="right">
+            <el-table-column label="操作" width="340" align="center" fixed="right">
               <template #default="{ row }">
                 <el-button
                   v-if="row.status === 'running' || row.status === 'pending'"
@@ -275,6 +275,19 @@
                 >
                   <i class="fas fa-chart-line"></i> 进度
                 </el-button>
+                <el-tooltip
+                  v-if="row.can_resume"
+                  content="从上次中断处继续执行，已完成的记录与结果不会重跑"
+                  placement="top"
+                >
+                  <el-button
+                    size="small" type="warning" text
+                    :loading="resumingBatchId === row.batch_id"
+                    @click="handleResumeBatch(row)"
+                  >
+                    <i class="fas fa-play-circle"></i> 续跑
+                  </el-button>
+                </el-tooltip>
                 <el-button size="small" type="primary" text @click="openBatchDetail(row)">
                   <i class="fas fa-eye"></i> 详情
                 </el-button>
@@ -366,7 +379,16 @@
               </el-timeline>
               <el-empty v-else description="暂无日志" :image-size="60" />
 
-              <div style="margin-top: 16px; text-align: right;">
+              <div style="margin-top: 16px; display: flex; justify-content: flex-end; gap: 8px;">
+                <el-button
+                  v-if="batchDetail.can_resume"
+                  type="warning"
+                  :loading="resumingBatchId === batchDetail.batch_id"
+                  @click="handleResumeBatch(batchDetail)"
+                >
+                  <i class="fas fa-play-circle"></i>
+                  {{ batchDetail.processed_rows > 0 ? `从第 ${batchDetail.processed_rows + 1} 行续跑` : '重新执行' }}
+                </el-button>
                 <el-button
                   type="success"
                   :disabled="!batchDetail.output_file"
@@ -2954,6 +2976,7 @@ const selectedBatchRows = ref([])
 const batchDetailVisible = ref(false)
 const batchDetail = ref(null)
 const batchDetailRow = ref(null)
+const resumingBatchId = ref('')
 let batchPollTimer = null
 
 const batchHasRunning = computed(() => batchList.value.some(r => r.status === 'running' || r.status === 'pending'))
@@ -3037,6 +3060,36 @@ async function openBatchDetail(row) {
     batchDetail.value = res.data || null
   } catch {
     batchDetailVisible.value = false
+  }
+}
+
+async function handleResumeBatch(row) {
+  if (!row || !row.batch_id) return
+  const processed = row.processed_rows || 0
+  const total = row.total_rows || 0
+  const message = (total > 0 && processed >= total)
+    ? `已处理 ${processed}/${total} 行，续跑将保留已有结果并重新生成结果文件，是否继续？`
+    : `将从第 ${processed + 1} 行继续执行（已完成 ${processed} 行不会重跑，保留其结果），是否继续？`
+  try {
+    await ElMessageBox.confirm(message, '断点续跑', {
+      confirmButtonText: '开始续跑',
+      cancelButtonText: '取消',
+      type: 'warning',
+    })
+  } catch {
+    return
+  }
+  resumingBatchId.value = row.batch_id
+  try {
+    const res = await api.systemTask.resumeBatch(row.batch_id)
+    ElMessage.success(res.message || '已提交续跑')
+    batchDetailVisible.value = false
+    startBatchStream(row.batch_id)
+    fetchBatches()
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.message || '续跑失败')
+  } finally {
+    resumingBatchId.value = ''
   }
 }
 

@@ -23,7 +23,7 @@
 
 <!-- 徽章 -->
 <p>
-  <img src="https://img.shields.io/badge/version-2.7.19-blue?style=flat-square" alt="version" />
+  <img src="https://img.shields.io/badge/version-2.7.20-blue?style=flat-square" alt="version" />
   <img src="https://img.shields.io/badge/python-3.10+-yellow?style=flat-square&logo=python&logoColor=white" alt="python" />
   <img src="https://img.shields.io/badge/vue-3-green?style=flat-square&logo=vuedotjs&logoColor=white" alt="vue" />
   <img src="https://img.shields.io/badge/flask-black?style=flat-square&logo=flask&logoColor=white" alt="flask" />
@@ -157,6 +157,18 @@
 - **继续执行条件**：可为依赖 API 任务设置响应判断条件（如 `code == 0 and data.status == 'SUCCESS'`），支持点路径、`{{data.status}}`、比较符 `> >= == != < <= contains` 与 `and/or`（`&&/||`）；条件满足才继续执行当前任务，不满足则**不发送请求**，执行状态标记为「已跳过」（`skipped`）并记录条件表达式与响应字段当前值作为跳过原因（详情页、执行列表悬停、进度弹窗均可见，来源任务自身被跳过时也会链式传递跳过原因）
 - **依赖 API 参数传递**：执行当前任务时传入的参数中，与来源任务同名的参数会自动传给来源任务；来源任务只接收它`参数配置`中声明的参数，以及其请求地址/请求头/请求体/表单字段/加签密钥/参数来源 SQL 中占位符或 `:param` 引用的参数，避免携带无关参数；来源任务自身配置的参数来源（SQL 脚本/API 任务）同样参与补全
 - 列表「参数来源」列以「脚本获取 / API获取」标签区分，并提示对应来源名称
+
+</details>
+
+<details>
+<summary><strong>⏯️ 系统任务批量执行断点续跑</strong> — 报错中断后从断点继续，不重跑已完成记录</summary>
+
+- 逐行落盘断点：每处理完一行参数，先把该行的输入列、结果列与状态写入断点文件（JSONL，`batch.checkpoint_file`），再推进批次已处理行数并提交
+- 失败/中断/进程重启后：在「批量任务」列表或详情中点击「续跑 / 从第 N 行续跑」，从 `processed_rows + 1` 行继续执行，已完成行**不会重新请求**，其执行记录与结果保持原样
+- 结果完整性：续跑前先从断点重建前面已完成行的输出与结果列，全部行处理完后统一生成最终 Excel，前面已完成行的结果不会丢失
+- 跳过与失败行保留：已完成行中的失败/跳过状态与原因会原样保留在最终结果中；本次中断所在行会重新执行
+- 断点安全：读取断点时自动截断上次异常遗留的未提交尾行，校验断点行数与已处理行数一致；断点缺失/损坏/不完整时拒绝续跑并给出明确原因
+- 状态识别：进程重启后遗留的「执行中」批次不再被误判为仍在运行，可直接续跑；真正运行中的批次拒绝重复续跑；成功后自动清理断点文件，删除批次时同步清理结果与断点文件
 
 </details>
 
@@ -480,6 +492,7 @@ WHERE merchant_id = :value
 
 | 日期 | 版本 | 内容 |
 |------|------|------|
+| 2026-12-18 | v2.7.20 | 系统任务**批量执行支持断点续跑**：① **模型** `system_task_batches` 新增 `checkpoint_file`（String(500)），记录该批次断点文件路径；② **逐行断点** 每行处理完先把该行的输入列、结果列、执行状态与错误信息整理为输出行并追加写入 JSONL 断点文件（flush + fsync），再更新 `processed_rows/success_count/failure_count/progress` 并提交，异常中断后可精确恢复已完成行；③ **断点恢复** 新增 `_load_checkpoint`：读取前 `processed_rows` 行重建输出行、结果列顺序与成功/失败计数，自动截断异常遗留的未提交尾行，断点文件缺失/损坏/不完整时拒绝续跑；新执行自动清理旧断点，全部完成后统一写结果 Excel 并清理断点文件；④ **续跑接口** 新增 `POST /api/system-tasks/batch/<batch_id>/resume`：校验权限/参数文件/断点文件，拒绝已完成与真正运行中的批次，将批次置为 pending 后异步从断点继续；列表与详情返回 `can_resume`；列表/详情/删除相关接口补齐断点信息与断点文件清理；⑤ **卡片/列表** 列表与详情显示「续跑 / 从第 N 行续跑」按钮（带确认提示与进度流重连）；⑥ **中断定位** 失败时保留当前进度并在错误信息前标注「第 N 行处理中断」，不再把进度强行置为 100%；新增进程内 `_running_batches` 集合识别进程重启后遗留的“假运行中”批次并允许续跑，同时阻止真实运行中批次被重复启动；⑦ 失败/跳过行的状态与原因原样保留在最终结果，续跑从 `processed_rows + 1` 行继续，已完成行不重跑。后端 `py_compile`、前端 `vite build` 通过；断点加载/截断遗留尾行/不完整与缺失报错用例通过 |
 | 2026-12-18 | v2.7.19 | 系统任务依赖 API 参数来源支持**继续执行条件与跳过**，并明确**依赖任务参数传递**：① **模型** `system_tasks` 新增 `param_source_condition`（TEXT，自动迁移加列），`to_dict()` 输出；② **条件判断** 新增 `backend/app/utils/response_condition.py`（与工作流条件同语法，手写解析不使用 eval）：支持响应字段点路径（`code`、`data.status`、`data.list.0.id`）与 `{{data.status}}`、比较符 `> >= == != < <= contains`、逻辑 `and/or`（`&&/||`）、字面量与真值判断；上下文为来源 API 的原始 JSON 响应并附加 `status_code`；条件不满足时当前任务不发请求，`_execute_api` / `execute_api_sync` 将其执行记录标记为 `skipped`，写入 `result_data.skip_reason` 与 `error_message`，日志记录表达式及引用字段当前值（如 `data.status=FAILED`），来源任务自身被跳过时链式传递原因；③ **参数传递** 新增 `_build_api_source_input_params`：来源任务只接收其 `params_config` 声明的参数及请求模板/参数来源 SQL 中 `{{param}}`、`:param` 引用的参数，同名从当前任务执行参数取值传递，避免把无关参数发送给来源 API；④ **状态贯通** SSE 终态包含 `skipped`；工作流等待系统任务、工单批量执行、任务面板终态均识别 `skipped`；AI 同步执行结果返回 `skipped` 与 `skip_reason`；批量执行结果行「执行状态」对跳过行写「跳过」并附原因；前端执行列表/详情/进度弹窗新增「已跳过」标签、跳过原因提示与悬停原因，任务徽标/通知中心状态映射补充；⑤ **配置与校验** 路由保存校验并持久化 `param_source_condition`（仅 API 来源保留，切回 SQL 自动清空），编辑页新增「继续执行条件」输入框与语法说明。后端 `py_compile`、前端 `vite build` 通过；条件表达式 27 组用例、依赖参数过滤、条件跳过原因、条件满足映射、跳过状态落库用例全部通过 |
 | 2026-12-18 | v2.7.18 | 系统任务**参数来源支持 API 任务响应**：① **模型** `system_tasks` 新增 `param_source_type`（`sql`/`api`）与 `param_source_api_task_id`（自引用外键），启动自动迁移加列；`to_dict()` 输出来源类型；② **执行链路** `_resolve_param_source` 按来源类型分流——SQL 分支保持原逻辑，新增 `_resolve_param_source_from_api`：先创建并执行来源 API 任务的执行记录（可传入当前任务参数，支持 SSH 跳板机/签名/占位符/枚举映射等既有能力），再从其原始 JSON 响应用点路径（如 `data.token`、`data.list.0.id`）提取字段映射到目标参数；未配置映射时自动合并响应第一层字段；来源失败或无结果时中止主任务；③ **循环保护** 执行时携带已访问任务 ID 链路，接口保存时同样校验来源任务为启用/API 类型且禁止自引用与循环引用；④ **公共逻辑** 抽取 `_extract_source_field`、`_stringify_source_value`、`_apply_source_mapping_item` 供 SQL/API 两种来源共用（枚举映射、默认值、dict/list 转 JSON、bool 转 true/false、None 转空串）；⑤ **路由** 新增 `_resolve_param_source_payload` 统一校验 create/update，列表与详情返回 `param_source_api_task_name`；⑥ **前端** 参数来源区新增「SQL脚本 / API任务响应」类型切换与 API 任务下拉（排除当前编辑任务自身），映射输入提示与文案随类型切换，列表标签区分「脚本获取 / API获取」，执行对话框提示同步区分。后端 `py_compile`、前端 `vite build` 通过；字段提取/映射/自动合并/循环检测/失败传播/路由分流用例全部通过 |
 | 2026-12-18 | v2.7.17 | 系统任务 **API 类型参数占位符支持函数**：新增 `backend/app/utils/placeholder_functions.py` 安全渲染器（手写解析器，不使用 eval），支持在 API 地址、请求头、请求体、表单字段、加签密钥中使用 `{{函数}}` 与 `{{param | 函数}}` 两种写法。① **生成类**：`random(n)` / `random_num(n)` 生成 n 位随机数字（首位非 0），`random(n, 'digits' | 'alnum' | 'alpha' | 'alpha_lower' | 'alpha_upper' | 'hex' | 'hex_upper')`、`random_digits(n)`、`random_str(n)`、`random_int(min, max)`、`uuid()`、`uuid_hex()`、`timestamp()`、`timestamp_ms()`、`now(fmt)`；② **参数处理**：`substr(start, length?)`、`left/first/take(n)`、`right/last(n)`、`upper`、`lower`、`trim`、`length`、`md5`、`sha256`、`base64`、`urlencode`、`default(fallback)`、`pad_left/pad_right(width, fill)`、`replace(old, new)`，支持链式 `|` 与嵌套调用；③ **兼容与安全**：普通 `{{param}}` 行为不变，未知参数占位符保持原样，参数名含点/横线/中文时优先精确匹配，非法函数调用抛出明确错误；④ **接入范围**：`_prepare_api_request`（直连/SSH/批量）、`execute_api_sync`（AI 同步执行）、`_resolve_sign_secret`（加签密钥）统一走渲染器，请求头也支持占位符替换并正确从 query 参数中去重；无参数时生成类占位符仍可渲染。⑤ **前端**：系统任务参数配置区新增占位符函数提示与「查看全部函数」弹层。渲染器用例（随机数/截取/哈希/链式/嵌套/未知占位符保留/非法函数报错）与 `_prepare_api_request` 集成用例全部通过，后端 `py_compile`、前端 `vite build` 均通过 |

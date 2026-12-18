@@ -291,6 +291,7 @@ class SystemTaskBatch(db.Model):
     params_defaults = db.Column(db.Text, comment='固定参数值(JSON): {参数名: 固定值}')
     database_id = db.Column(db.Integer, comment='执行使用的数据库连接ID')
     output_file = db.Column(db.String(500), comment='汇总结果文件路径')
+    checkpoint_file = db.Column(db.String(500), comment='断点文件路径(JSONL，记录逐行输出结果用于断点续跑)')
     error_message = db.Column(db.Text, comment='错误信息')
     logs = db.Column(db.Text, comment='执行日志(JSON)')
     created_by = db.Column(db.Integer, db.ForeignKey('users.id'), comment='创建用户ID')
@@ -355,6 +356,7 @@ class SystemTaskBatch(db.Model):
             'params_defaults': self.get_params_defaults(),
             'database_id': self.database_id,
             'output_file': self.output_file,
+            'checkpoint_file': self.checkpoint_file,
             'error_message': self.error_message,
             'logs': self.get_logs(),
             'created_by': self.created_by,

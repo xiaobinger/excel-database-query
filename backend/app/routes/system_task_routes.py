@@ -722,6 +722,7 @@ def list_batches():
         data['created_by_name'] = user_map.get(batch.created_by) or '-'
         data['output_file_name'] = os.path.basename(batch.output_file) if batch.output_file else None
         data['output_exists'] = bool(batch.output_file and os.path.exists(batch.output_file))
+        data['can_resume'] = SystemTaskBatchService.can_resume(batch)
         data.pop('logs', None)  # 列表不返回完整日志，详情接口再取
         items.append(data)
 
@@ -750,12 +751,13 @@ def delete_batches():
         if batch.status in ('pending', 'running'):
             skipped.append(f'{batch.batch_id}：执行中不可删除')
             continue
-        # 同步清理结果文件，避免留下孤儿文件
-        if batch.output_file and os.path.exists(batch.output_file):
-            try:
-                os.remove(batch.output_file)
-            except OSError as exc:
-                logger.warning(f'删除批量结果文件失败: {batch.output_file} - {exc}')
+        # 同步清理结果文件与断点文件，避免留下孤儿文件
+        for cleanup_path in (batch.output_file, batch.checkpoint_file):
+            if cleanup_path and os.path.exists(cleanup_path):
+                try:
+                    os.remove(cleanup_path)
+                except OSError as exc:
+                    logger.warning(f'删除批量文件失败: {cleanup_path} - {exc}')
         db.session.delete(batch)
         deleted += 1
 
@@ -774,7 +776,61 @@ def get_batch_status(batch_id):
     if current_user and not current_user.is_admin() and batch.created_by != current_user.id:
         return jsonify({'success': False, 'message': '无权查看此批量执行记录'}), 403
 
-    return jsonify({'success': True, 'data': batch.to_dict()})
+    data = batch.to_dict()
+    data['can_resume'] = SystemTaskBatchService.can_resume(batch)
+    return jsonify({'success': True, 'data': data})
+
+
+@system_task_bp.route('/batch/<batch_id>/resume', methods=['POST'])
+@login_required
+def resume_batch(batch_id):
+    """断点续跑：从上次中断处继续执行，保留已完成行的结果与执行记录"""
+    batch = SystemTaskBatch.query.filter_by(batch_id=batch_id).first()
+    if not batch:
+        return jsonify({'success': False, 'message': '批量执行记录不存在'}), 404
+
+    current_user = get_current_user()
+    if current_user and not current_user.is_admin() and batch.created_by != current_user.id:
+        return jsonify({'success': False, 'message': '无权操作此批量执行记录'}), 403
+
+    if batch.status == 'completed':
+        return jsonify({'success': False, 'message': '该批次已完成，无需续跑'}), 400
+    if SystemTaskBatchService.is_batch_running(batch_id):
+        return jsonify({'success': False, 'message': '该批次正在执行中，请等待执行完成'}), 400
+    if not batch.input_file or not os.path.exists(batch.input_file):
+        return jsonify({'success': False, 'message': '参数文件不存在，无法续跑'}), 400
+
+    processed = batch.processed_rows or 0
+    if processed > 0 and not (batch.checkpoint_file and os.path.exists(batch.checkpoint_file)):
+        return jsonify({
+            'success': False,
+            'message': '缺少断点记录文件，无法从断点续跑，请重新发起批量执行'
+        }), 400
+
+    old_status = batch.status
+    batch.status = 'pending'
+    batch.error_message = None
+    batch.completed_at = None
+    db.session.commit()
+
+    app = current_app._get_current_object()
+    if not SystemTaskBatchService.execute_async(app, batch.batch_id):
+        batch.status = old_status
+        db.session.commit()
+        return jsonify({'success': False, 'message': '该批次正在执行中，请等待执行完成'}), 400
+
+    total = batch.total_rows or 0
+    if total and processed >= total:
+        message = f'已处理 {processed}/{total} 行，将保留已有结果并重新生成结果文件'
+    else:
+        message = f'已提交续跑，将从第 {processed + 1} 行继续执行（已完成 {processed} 行不会重跑）'
+
+    return jsonify({
+        'success': True,
+        'batch_id': batch.batch_id,
+        'resume_from': processed + 1,
+        'message': message,
+    })
 
 
 @system_task_bp.route('/batch/<batch_id>/stream', methods=['GET'])
