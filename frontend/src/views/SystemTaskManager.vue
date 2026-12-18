@@ -68,10 +68,14 @@
                 <span v-else style="color: #c0c4cc">-</span>
               </template>
             </el-table-column>
-            <el-table-column label="参数来源" width="90" align="center">
+            <el-table-column label="参数来源" width="100" align="center">
               <template #default="{ row }">
-                <el-tooltip v-if="row.param_source_enabled" :content="`脚本: ${row.param_source_script_name || '未知'}`" placement="top">
-                  <el-tag size="small" type="info">脚本获取</el-tag>
+                <el-tooltip
+                  v-if="row.param_source_enabled"
+                  :content="row.param_source_type === 'api' ? `API任务: ${row.param_source_api_task_name || '未知'}` : `脚本: ${row.param_source_script_name || '未知'}`"
+                  placement="top"
+                >
+                  <el-tag size="small" type="info">{{ row.param_source_type === 'api' ? 'API获取' : '脚本获取' }}</el-tag>
                 </el-tooltip>
                 <span v-else style="color: #c0c4cc">-</span>
               </template>
@@ -806,11 +810,11 @@
           <el-divider content-position="left">
             <span style="display: inline-flex; align-items: center; gap: 6px;">
               <i class="fas fa-database" style="color: #409eff;"></i>
-              参数来源脚本
+              参数来源
             </span>
           </el-divider>
 
-          <el-form-item label="启用从脚本获取参数">
+          <el-form-item label="启用动态参数来源">
             <div class="param-source-toggle">
               <el-switch
                 v-model="form.param_source_enabled"
@@ -821,7 +825,7 @@
               />
               <span class="param-source-hint">
                 <i class="fas fa-info-circle"></i>
-                启用后，执行任务前将先运行参数来源脚本，其查询结果会作为额外参数注入主任务
+                启用后，执行任务前将先执行参数来源（SQL脚本或API任务），其结果会作为额外参数注入主任务
               </span>
             </div>
           </el-form-item>
@@ -833,35 +837,67 @@
                 <span>数据源配置</span>
               </div>
 
-              <el-form-item label="参数来源脚本">
-                <el-select v-model="form.param_source_script_id" placeholder="请选择SQL脚本" style="width: 100%" filterable clearable>
-                  <el-option
-                    v-for="s in sqlScripts"
-                    :key="s.id"
-                    :label="s.name"
-                    :value="s.id"
-                  />
-                </el-select>
-                <div class="param-source-hint">
-                  <i class="fas fa-lightbulb"></i>
-                  仅取查询结果的第一行用于填充任务参数
-                </div>
+              <el-form-item label="参数来源类型">
+                <el-radio-group v-model="form.param_source_type">
+                  <el-radio value="sql">SQL脚本</el-radio>
+                  <el-radio value="api">API任务响应</el-radio>
+                </el-radio-group>
               </el-form-item>
 
-              <el-form-item label="执行数据库">
-                <el-select v-model="form.param_source_db_id" placeholder="使用脚本默认数据库（可选）" style="width: 100%" clearable filterable>
-                  <el-option
-                    v-for="d in databases"
-                    :key="d.id"
-                    :label="d.name"
-                    :value="d.id"
-                  />
-                </el-select>
-                <div class="param-source-hint">
-                  <i class="fas fa-lightbulb"></i>
-                  不选择则使用参数来源脚本配置的默认数据库
-                </div>
-              </el-form-item>
+              <template v-if="form.param_source_type === 'sql'">
+                <el-form-item label="参数来源脚本">
+                  <el-select v-model="form.param_source_script_id" placeholder="请选择SQL脚本" style="width: 100%" filterable clearable>
+                    <el-option
+                      v-for="s in sqlScripts"
+                      :key="s.id"
+                      :label="s.name"
+                      :value="s.id"
+                    />
+                  </el-select>
+                  <div class="param-source-hint">
+                    <i class="fas fa-lightbulb"></i>
+                    仅取查询结果的第一行用于填充任务参数
+                  </div>
+                </el-form-item>
+
+                <el-form-item label="执行数据库">
+                  <el-select v-model="form.param_source_db_id" placeholder="使用脚本默认数据库（可选）" style="width: 100%" clearable filterable>
+                    <el-option
+                      v-for="d in databases"
+                      :key="d.id"
+                      :label="d.name"
+                      :value="d.id"
+                    />
+                  </el-select>
+                  <div class="param-source-hint">
+                    <i class="fas fa-lightbulb"></i>
+                    不选择则使用参数来源脚本配置的默认数据库
+                  </div>
+                </el-form-item>
+              </template>
+
+              <template v-else>
+                <el-form-item label="参数来源API任务">
+                  <el-select
+                    v-model="form.param_source_api_task_id"
+                    placeholder="请选择API类型系统任务"
+                    style="width: 100%"
+                    filterable
+                    clearable
+                  >
+                    <el-option
+                      v-for="t in paramSourceApiTaskOptions"
+                      :key="t.id"
+                      :label="t.name"
+                      :value="t.id"
+                    />
+                  </el-select>
+                  <div class="param-source-hint">
+                    <i class="fas fa-lightbulb"></i>
+                    执行主任务前会先执行该API任务（可使用相同参数），并以其响应的JSON字段填充任务参数
+                  </div>
+                </el-form-item>
+              </template>
 
               <div class="param-source-divider">
                 <span><i class="fas fa-exchange-alt"></i> 字段映射</span>
@@ -869,8 +905,13 @@
 
               <div class="param-source-hint" style="margin-bottom: 12px;">
                 <i class="fas fa-info-circle"></i>
-                配置脚本返回字段到任务参数的映射关系；不配置则自动合并所有字段（参数名与脚本字段名相同）。
-                选择「枚举映射」时，脚本返回的字段值会作为 key，匹配枚举参数中的某个选项，并取该选项的实际值映射到目标参数。
+                <template v-if="form.param_source_type === 'api'">
+                  配置API响应字段到任务参数的映射关系，字段支持点路径（如 <code v-pre>data.token</code>、<code v-pre>data.list.0.id</code>）；不配置则自动合并响应JSON第一层的所有字段（参数名与响应字段名相同）。
+                </template>
+                <template v-else>
+                  配置脚本返回字段到任务参数的映射关系；不配置则自动合并所有字段（参数名与脚本字段名相同）。
+                </template>
+                选择「枚举映射」时，来源字段值会作为 key，匹配枚举参数中的某个选项，并取该选项的实际值映射到目标参数。
               </div>
 
               <div v-if="form.param_source_param_mapping.length === 0" class="param-source-empty">
@@ -885,7 +926,11 @@
                   class="param-source-mapping-row"
                   style="flex-wrap: wrap;"
                 >
-                  <el-input v-model="item.source_field" placeholder="脚本返回字段名" class="mapping-field" />
+                  <el-input
+                    v-model="item.source_field"
+                    :placeholder="form.param_source_type === 'api' ? '响应字段路径(如 data.token)' : '脚本返回字段名'"
+                    class="mapping-field"
+                  />
                   <span class="mapping-arrow">
                     <i class="fas fa-arrow-right"></i>
                   </span>
@@ -944,7 +989,7 @@
 
               <div class="param-source-warning">
                 <i class="fas fa-exclamation-triangle"></i>
-                <span>若参数来源脚本执行失败或未返回结果，将中止主任务执行</span>
+                <span>若参数来源（脚本/API任务）执行失败或未返回结果，将中止主任务执行</span>
               </div>
             </div>
           </transition>
@@ -1050,7 +1095,9 @@
         </p>
         <el-alert
           v-if="currentTask.param_source_enabled"
-          title="此任务启用了参数来源脚本，执行前将先运行 SQL 脚本获取动态参数；若执行失败或无返回将中止主任务"
+          :title="currentTask.param_source_type === 'api'
+            ? '此任务启用参数来源API任务，执行前将先执行来源API任务获取动态参数；若执行失败或无返回将中止主任务'
+            : '此任务启用了参数来源脚本，执行前将先运行 SQL 脚本获取动态参数；若执行失败或无返回将中止主任务'"
           type="warning"
           :closable="false"
           show-icon
@@ -1059,7 +1106,7 @@
           <template #title>
             <span style="display: inline-flex; align-items: center; gap: 6px; font-weight: 600;">
               <i class="fas fa-database"></i>
-              已启用参数来源脚本
+              {{ currentTask.param_source_type === 'api' ? '已启用参数来源API任务' : '已启用参数来源脚本' }}
             </span>
           </template>
         </el-alert>
@@ -1620,8 +1667,10 @@ const defaultForm = {
   params_config: [],
   response_mapping: [],
   param_source_enabled: false,
+  param_source_type: 'sql',
   param_source_script_id: null,
   param_source_db_id: null,
+  param_source_api_task_id: null,
   param_source_param_mapping: [],
   sign_enabled: false,
   sign_key: '',
@@ -1953,6 +2002,11 @@ function onEnumSourceChange(param) {
 // 参数来源映射：可选的枚举参数（用于枚举映射）
 const enumParamsForMapping = computed(() => (form.params_config || []).filter(p => p.type === 'enum' && p.name))
 
+// 参数来源可选的 API 任务（排除当前编辑的任务自身）
+const paramSourceApiTaskOptions = computed(() => (taskList.value || []).filter(
+  t => t.task_type === 'api' && (!isEdit.value || t.id !== editId.value)
+))
+
 function addParamSourceMapping() {
   if (!form.param_source_param_mapping) form.param_source_param_mapping = []
   form.param_source_param_mapping.push({
@@ -2104,8 +2158,10 @@ function openDialog(row) {
       script_timeout: row.script_timeout || 60,
       script_env: row.script_env || {},
       param_source_enabled: row.param_source_enabled || false,
+      param_source_type: row.param_source_type || (row.param_source_api_task_id && !row.param_source_script_id ? 'api' : 'sql'),
       param_source_script_id: row.param_source_script_id || null,
       param_source_db_id: row.param_source_db_id || null,
+      param_source_api_task_id: row.param_source_api_task_id || null,
       param_source_param_mapping: (row.param_source_param_mapping && Array.isArray(row.param_source_param_mapping))
         ? row.param_source_param_mapping.map(m => ({
             mode: 'direct',
@@ -2204,9 +2260,17 @@ async function handleSubmit() {
     }
     if (form.task_type === 'api' || form.task_type === 'script') {
       payload.param_source_enabled = form.param_source_enabled || false
+      payload.param_source_type = form.param_source_type || 'sql'
       if (form.param_source_enabled) {
-        payload.param_source_script_id = form.param_source_script_id
-        payload.param_source_db_id = form.param_source_db_id || null
+        if (payload.param_source_type === 'api') {
+          payload.param_source_api_task_id = form.param_source_api_task_id || null
+          payload.param_source_script_id = null
+          payload.param_source_db_id = null
+        } else {
+          payload.param_source_script_id = form.param_source_script_id
+          payload.param_source_db_id = form.param_source_db_id || null
+          payload.param_source_api_task_id = null
+        }
         payload.param_source_param_mapping = (form.param_source_param_mapping || [])
           .filter(m => m.source_field && (m.target_param || m.enum_param))
           .map(m => {

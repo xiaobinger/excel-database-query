@@ -21,6 +21,81 @@ logger = logging.getLogger(__name__)
 system_task_bp = Blueprint('system_task', __name__, url_prefix='/api/system-tasks')
 
 
+def _resolve_param_source_payload(data, existing_task=None):
+    """解析并校验参数来源配置（SQL脚本 / API任务响应），返回 (配置字典, 错误信息)"""
+    enabled = data.get(
+        'param_source_enabled',
+        existing_task.param_source_enabled if existing_task else False,
+    )
+    raw_type = data.get(
+        'param_source_type',
+        (existing_task.param_source_type if existing_task else None) or 'sql',
+    )
+    source_type = (raw_type or 'sql').strip().lower()
+    if source_type not in ('sql', 'api'):
+        return None, '参数来源类型不正确，仅支持 sql / api'
+
+    script_id = data.get(
+        'param_source_script_id',
+        existing_task.param_source_script_id if existing_task else None,
+    )
+    db_id = data.get(
+        'param_source_db_id',
+        existing_task.param_source_db_id if existing_task else None,
+    )
+    api_task_id = data.get(
+        'param_source_api_task_id',
+        existing_task.param_source_api_task_id if existing_task else None,
+    )
+
+    values = {
+        'param_source_enabled': bool(enabled),
+        'param_source_type': source_type,
+        'param_source_script_id': script_id or None,
+        'param_source_db_id': db_id or None,
+        'param_source_api_task_id': api_task_id or None,
+    }
+    if not enabled or source_type != 'api':
+        return values, None
+
+    if not api_task_id:
+        return None, '请选择参数来源API任务'
+    try:
+        api_task_id = int(api_task_id)
+    except (TypeError, ValueError):
+        return None, '参数来源API任务ID不正确'
+    source_task = SystemTask.query.get(api_task_id)
+    if not source_task:
+        return None, '参数来源API任务不存在'
+    if source_task.task_type != 'api':
+        return None, '参数来源任务必须是API类型'
+    if existing_task and source_task.id == existing_task.id:
+        return None, '参数来源API任务不能是当前任务自身'
+
+    current_task_id = existing_task.id if existing_task else None
+    seen = set()
+    cur = source_task
+    while cur is not None:
+        if current_task_id is not None and cur.id == current_task_id:
+            return None, '参数来源API任务存在循环引用'
+        if cur.id in seen:
+            return None, '参数来源API任务存在循环引用'
+        seen.add(cur.id)
+        if not cur.param_source_enabled:
+            break
+        cur_type = (cur.param_source_type or (
+            'api' if cur.param_source_api_task_id and not cur.param_source_script_id else 'sql'
+        )).strip().lower()
+        if cur_type != 'api' or not cur.param_source_api_task_id:
+            break
+        cur = SystemTask.query.get(cur.param_source_api_task_id)
+
+    values['param_source_api_task_id'] = api_task_id
+    values['param_source_script_id'] = None
+    values['param_source_db_id'] = None
+    return values, None
+
+
 def _normalize_ssh_config_id(value, require_jump_host=True):
     """校验并转换API任务使用的SSH配置ID（跳板机必须是跳板机，目标机必须不是跳板机）"""
     if value in (None, '', 0, '0'):
@@ -69,6 +144,9 @@ def get_system_tasks():
         if task.param_source_db_id:
             ps_conn = DatabaseConnection.query.get(task.param_source_db_id)
             d['param_source_db_name'] = ps_conn.name if ps_conn else '未知'
+        if task.param_source_api_task_id:
+            ps_api = SystemTask.query.get(task.param_source_api_task_id)
+            d['param_source_api_task_name'] = ps_api.name if ps_api else '未知'
         result.append(d)
     return jsonify({'success': True, 'data': result})
 
@@ -99,6 +177,9 @@ def get_system_task(task_id):
     if task.param_source_db_id:
         ps_conn = DatabaseConnection.query.get(task.param_source_db_id)
         d['param_source_db_name'] = ps_conn.name if ps_conn else '未知'
+    if task.param_source_api_task_id:
+        ps_api = SystemTask.query.get(task.param_source_api_task_id)
+        d['param_source_api_task_name'] = ps_api.name if ps_api else '未知'
     return jsonify({'success': True, 'data': d})
 
 
@@ -125,6 +206,10 @@ def create_system_task():
     if target_ssh_config_id and not ssh_config_id:
         return jsonify({'success': False, 'message': '请先选择SSH跳板机'}), 400
 
+    param_source_values, param_source_error = _resolve_param_source_payload(data)
+    if param_source_error:
+        return jsonify({'success': False, 'message': param_source_error}), 400
+
     task = SystemTask(
         name=name,
         description=data.get('description', ''),
@@ -141,9 +226,11 @@ def create_system_task():
         script_type=data.get('script_type', 'python'),
         script_path=data.get('script_path', ''),
         script_timeout=data.get('script_timeout', 60),
-        param_source_enabled=data.get('param_source_enabled', False),
-        param_source_script_id=data.get('param_source_script_id'),
-        param_source_db_id=data.get('param_source_db_id'),
+        param_source_enabled=param_source_values['param_source_enabled'],
+        param_source_type=param_source_values['param_source_type'],
+        param_source_script_id=param_source_values['param_source_script_id'],
+        param_source_db_id=param_source_values['param_source_db_id'],
+        param_source_api_task_id=param_source_values['param_source_api_task_id'],
         ai_notes=data.get('ai_notes', ''),
         sign_enabled=data.get('sign_enabled', False),
         sign_key=data.get('sign_key', ''),
@@ -217,11 +304,14 @@ def update_system_task(task_id):
         data['ssh_config_id'] = ssh_config_id
         data['target_ssh_config_id'] = target_ssh_config_id
 
+    param_source_values, param_source_error = _resolve_param_source_payload(data, existing_task=task)
+    if param_source_error:
+        return jsonify({'success': False, 'message': param_source_error}), 400
+
     simple_fields = [
         'name', 'description', 'task_type', 'script_id', 'database_connection_id',
         'api_method', 'api_url', 'api_body', 'api_body_type', 'api_timeout', 'ssh_config_id', 'target_ssh_config_id',
         'script_type', 'script_path', 'script_timeout',
-        'param_source_enabled', 'param_source_script_id', 'param_source_db_id',
         'ai_notes',
         'sign_enabled', 'sign_key', 'sign_method', 'sign_param_name', 'sign_append_type',
         'is_enabled'
@@ -229,6 +319,8 @@ def update_system_task(task_id):
     for key in simple_fields:
         if key in data:
             setattr(task, key, data[key])
+    for key, value in param_source_values.items():
+        setattr(task, key, value)
 
     if 'database_ids' in data:
         task.set_database_ids(data['database_ids'])

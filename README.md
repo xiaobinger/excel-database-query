@@ -23,7 +23,7 @@
 
 <!-- 徽章 -->
 <p>
-  <img src="https://img.shields.io/badge/version-2.7.17-blue?style=flat-square" alt="version" />
+  <img src="https://img.shields.io/badge/version-2.7.18-blue?style=flat-square" alt="version" />
   <img src="https://img.shields.io/badge/python-3.10+-yellow?style=flat-square&logo=python&logoColor=white" alt="python" />
   <img src="https://img.shields.io/badge/vue-3-green?style=flat-square&logo=vuedotjs&logoColor=white" alt="vue" />
   <img src="https://img.shields.io/badge/flask-black?style=flat-square&logo=flask&logoColor=white" alt="flask" />
@@ -143,6 +143,18 @@
 - 参数处理（管道 `{{param | 函数}}` 或调用 `{{函数(param, ...)}}`）：`left(6)` / `first(6)` / `take(6)` 前 N 位、`right(4)` / `last(4)` 后 N 位、`substr(0, 6)` 子串（起始可为负）、`upper` / `lower` / `trim` / `length`、`md5` / `sha256` / `base64` / `urlencode`、`default('x')`、`pad_left(6, '0')` / `pad_right(6, ' ')`、`replace('a', 'b')`
 - 支持链式调用 `{{param | trim | left(6)}}` 与嵌套 `{{upper(substr(param, 0, 4))}}`；未知参数占位符保持原样，非法函数调用会明确报错
 - 覆盖直连、SSH 跳板机、批量执行、AI 同步执行及混合工作流调用路径；前端参数配置区提供「查看全部函数」说明弹层
+
+</details>
+
+<details>
+<summary><strong>🔗 系统任务动态参数来源</strong> — 执行前从 SQL 脚本或另一个 API 任务响应获取参数</summary>
+
+- 适用：系统任务中的 API / 本地脚本类型，执行前先执行「参数来源」并注入动态参数；来源执行失败或无结果会中止主任务
+- 两种来源类型：**SQL 脚本**（取查询结果第一行字段）或 **API 任务响应**（先执行所选 API 类型系统任务，可使用相同参数，再从其 JSON 响应中取字段）
+- 字段映射：`直接映射` 或 `枚举映射`（来源值作为 key 匹配枚举选项，取实际值；未匹配时可设默认值）；API 响应字段支持点路径（如 `data.token`、`data.list.0.id`）
+- 不配置映射时自动合并来源字段到同名任务参数；API 来源仅自动合并响应 JSON 第一层字段
+- 来源 API 任务执行记录独立落库，可在执行历史中追溯；后端保存时校验来源任务存在且为 API 类型，并检测循环引用（A→B→A、自引用）
+- 列表「参数来源」列以「脚本获取 / API获取」标签区分，并提示对应来源名称
 
 </details>
 
@@ -466,6 +478,7 @@ WHERE merchant_id = :value
 
 | 日期 | 版本 | 内容 |
 |------|------|------|
+| 2026-12-18 | v2.7.18 | 系统任务**参数来源支持 API 任务响应**：① **模型** `system_tasks` 新增 `param_source_type`（`sql`/`api`）与 `param_source_api_task_id`（自引用外键），启动自动迁移加列；`to_dict()` 输出来源类型；② **执行链路** `_resolve_param_source` 按来源类型分流——SQL 分支保持原逻辑，新增 `_resolve_param_source_from_api`：先创建并执行来源 API 任务的执行记录（可传入当前任务参数，支持 SSH 跳板机/签名/占位符/枚举映射等既有能力），再从其原始 JSON 响应用点路径（如 `data.token`、`data.list.0.id`）提取字段映射到目标参数；未配置映射时自动合并响应第一层字段；来源失败或无结果时中止主任务；③ **循环保护** 执行时携带已访问任务 ID 链路，接口保存时同样校验来源任务为启用/API 类型且禁止自引用与循环引用；④ **公共逻辑** 抽取 `_extract_source_field`、`_stringify_source_value`、`_apply_source_mapping_item` 供 SQL/API 两种来源共用（枚举映射、默认值、dict/list 转 JSON、bool 转 true/false、None 转空串）；⑤ **路由** 新增 `_resolve_param_source_payload` 统一校验 create/update，列表与详情返回 `param_source_api_task_name`；⑥ **前端** 参数来源区新增「SQL脚本 / API任务响应」类型切换与 API 任务下拉（排除当前编辑任务自身），映射输入提示与文案随类型切换，列表标签区分「脚本获取 / API获取」，执行对话框提示同步区分。后端 `py_compile`、前端 `vite build` 通过；字段提取/映射/自动合并/循环检测/失败传播/路由分流用例全部通过 |
 | 2026-12-18 | v2.7.17 | 系统任务 **API 类型参数占位符支持函数**：新增 `backend/app/utils/placeholder_functions.py` 安全渲染器（手写解析器，不使用 eval），支持在 API 地址、请求头、请求体、表单字段、加签密钥中使用 `{{函数}}` 与 `{{param | 函数}}` 两种写法。① **生成类**：`random(n)` / `random_num(n)` 生成 n 位随机数字（首位非 0），`random(n, 'digits' | 'alnum' | 'alpha' | 'alpha_lower' | 'alpha_upper' | 'hex' | 'hex_upper')`、`random_digits(n)`、`random_str(n)`、`random_int(min, max)`、`uuid()`、`uuid_hex()`、`timestamp()`、`timestamp_ms()`、`now(fmt)`；② **参数处理**：`substr(start, length?)`、`left/first/take(n)`、`right/last(n)`、`upper`、`lower`、`trim`、`length`、`md5`、`sha256`、`base64`、`urlencode`、`default(fallback)`、`pad_left/pad_right(width, fill)`、`replace(old, new)`，支持链式 `|` 与嵌套调用；③ **兼容与安全**：普通 `{{param}}` 行为不变，未知参数占位符保持原样，参数名含点/横线/中文时优先精确匹配，非法函数调用抛出明确错误；④ **接入范围**：`_prepare_api_request`（直连/SSH/批量）、`execute_api_sync`（AI 同步执行）、`_resolve_sign_secret`（加签密钥）统一走渲染器，请求头也支持占位符替换并正确从 query 参数中去重；无参数时生成类占位符仍可渲染。⑤ **前端**：系统任务参数配置区新增占位符函数提示与「查看全部函数」弹层。渲染器用例（随机数/截取/哈希/链式/嵌套/未知占位符保留/非法函数报错）与 `_prepare_api_request` 集成用例全部通过，后端 `py_compile`、前端 `vite build` 均通过 |
 | 2026-11-25 | v2.7.16 | AI 对话**最大工具调用轮次改为按 Agent 配置**：原先 `ai_routes.py` 中硬编码 `MAX_TOOL_ROUNDS = 8`，现新增 `ai_agents.max_tool_rounds` 字段（默认 8，范围 1-50，启动时自动加列并回填默认值），流式对话创建工具循环时读取当前 Agent 配置（未指定 Agent 时回退默认 Agent，再回退 8）；Agent 管理界面新增「最大工具调用轮次」输入项（1-50，仅整数），创建/更新接口校验该字段，非法或越界回退默认 8。后端 `py_compile`、前端 `vite build` 均通过 |
 | 2026-11-25 | v2.7.15 | 监督者裁决全面改为 fail-closed，修复误批路径：① 新增 `_extract_first_json_object` 花括号配平扫描替代贪婪正则 `\{[\s\S]*\}`（贪婪会从首个 `{` 吞到最后一个 `}`，遇多段 JSON/正文花括号直接解析失败），截断或解析失败返回 None；② 对话复核 `_parse_verdict` 默认值由 approved 改为 flag_human，空输出/截断 JSON/未知文本/格式错误均转人工，approved 只能来自合法 JSON 的 verdict 字段，关键词兜底仅保留转人工与返工方向；③ 风险门禁 `_parse_tool_eval` 只接受布尔 `approved`，修复 `bool("false")==True` 及裸 `approved` 关键词命中截断串 `{"approved": false` 导致误放行的问题，解析失败默认不执行；④ 复核调用异常不再「按通过处理」，改为写 flag_human 复核记录并发 flagged 事件；⑤ 工单文本验收改为「开头标记优先 + 否定优先」（修复"未通过验收"命中"通过验收"被自动关闭），无有效裁决保持原状态转人工；⑥ 强制收尾语义修正：`_finalize_processed(force=True)` 不再写"已通过监督者验收"，轮次耗尽强制结束追加 `【未验收·轮次耗尽】` 标记并改发"待核实"通知；⑦ 前置评估由子串包含改为开头标记匹配，避免"尚未执行完成，需要验收"被误判。后端 `py_compile` 通过，解析器契约用例全部通过 |

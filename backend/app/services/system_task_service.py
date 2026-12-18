@@ -138,10 +138,31 @@ class SystemTaskService:
 
     @staticmethod
     def _resolve_param_source(execution: SystemTaskExecution, system_task: SystemTask,
-                              params_values: Dict[str, Any]) -> Dict[str, Any]:
-        if not system_task.param_source_enabled or not system_task.param_source_script_id:
+                              params_values: Dict[str, Any],
+                              visited_task_ids: set = None) -> Dict[str, Any]:
+        if not system_task.param_source_enabled:
             return params_values
 
+        source_type = (getattr(system_task, 'param_source_type', None) or '').strip().lower()
+        if source_type not in ('sql', 'api'):
+            source_type = 'api' if getattr(system_task, 'param_source_api_task_id', None) \
+                and not system_task.param_source_script_id else 'sql'
+
+        if source_type == 'api':
+            visited = set(visited_task_ids or ())
+            if system_task.id:
+                visited.add(system_task.id)
+            return SystemTaskService._resolve_param_source_from_api(
+                execution, system_task, params_values, visited
+            )
+
+        if not system_task.param_source_script_id:
+            return params_values
+        return SystemTaskService._resolve_param_source_from_sql(execution, system_task, params_values)
+
+    @staticmethod
+    def _resolve_param_source_from_sql(execution: SystemTaskExecution, system_task: SystemTask,
+                                       params_values: Dict[str, Any]) -> Dict[str, Any]:
         execution.add_log('开始执行参数来源脚本，获取动态参数')
         db.session.commit()
 
@@ -217,69 +238,205 @@ class SystemTaskService:
                 source_field = m.get('source_field', '')
                 if not source_field or source_field not in last_query_result:
                     continue
-                raw_val = last_query_result[source_field]
-                source_value = '' if raw_val is None else str(raw_val)
-                mode = (m.get('mode') or 'direct').lower()
-
-                if mode == 'enum':
-                    # 枚举映射：脚本字段值作为 key，匹配枚举参数的某个选项，取该选项的实际值映射到目标参数
-                    enum_param = (m.get('enum_param') or '').strip()
-                    target_param = (m.get('target_param') or enum_param).strip()
-                    if not enum_param or not target_param:
-                        continue
-                    options = SystemTaskService._resolve_enum_options(system_task, enum_param, global_enums)
-                    if not options:
-                        execution.add_log(f'枚举映射跳过：未找到枚举参数 {enum_param} 的选项', 'warning')
-                        continue
-                    match_field = (m.get('match_field') or 'value').lower()
-                    matched_value = None
-                    matched_label = ''
-                    for opt in options:
-                        if not isinstance(opt, dict):
-                            continue
-                        opt_value = '' if opt.get('value') is None else str(opt.get('value'))
-                        opt_label = '' if opt.get('label') is None else str(opt.get('label'))
-                        candidates = [opt_value, opt_label] if match_field == 'auto' \
-                            else ([opt_value] if match_field == 'value' else [opt_label])
-                        if source_value in candidates:
-                            matched_value = opt_value
-                            matched_label = opt_label
-                            break
-                    if matched_value is not None:
-                        merged[target_param] = matched_value
-                        mapped_count += 1
-                        execution.add_log(
-                            f'枚举映射：{source_field}={source_value} → 枚举参数 {enum_param} 选项'
-                            f'{matched_label or matched_value} → 参数 {target_param}={matched_value}'
-                        )
-                    elif m.get('fallback') not in (None, ''):
-                        merged[target_param] = str(m.get('fallback'))
-                        mapped_count += 1
-                        execution.add_log(
-                            f'枚举映射未匹配：{source_field}={source_value}，使用默认值 '
-                            f'{m.get("fallback")} → 参数 {target_param}', 'warning'
-                        )
-                    else:
-                        execution.add_log(
-                            f'枚举映射未匹配：{source_field}={source_value} 不在枚举参数 {enum_param} 的选项中，已跳过',
-                            'warning'
-                        )
-                    continue
-
-                target_param = m.get('target_param', '')
-                if not target_param:
-                    continue
-                merged[target_param] = source_value
-                mapped_count += 1
+                if SystemTaskService._apply_source_mapping_item(
+                    execution, system_task, m, last_query_result[source_field], merged, global_enums
+                ):
+                    mapped_count += 1
             execution.add_log(f'参数来源脚本执行成功，映射了 {mapped_count} 个参数')
             db.session.commit()
             return merged
         else:
             merged = dict(params_values) if params_values else {}
-            merged.update({k: str(v) if v is not None else '' for k, v in last_query_result.items()})
+            merged.update({
+                k: SystemTaskService._stringify_source_value(v)
+                for k, v in last_query_result.items()
+            })
             execution.add_log('参数来源脚本执行成功（无映射配置，自动合并所有字段）')
             db.session.commit()
             return merged
+
+    @staticmethod
+    def _stringify_source_value(value: Any) -> str:
+        if value is None:
+            return ''
+        if isinstance(value, bool):
+            return 'true' if value else 'false'
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False)
+        return str(value)
+
+    @staticmethod
+    def _extract_source_field(data: Any, field_path: str):
+        """按点路径提取来源字段值（支持 data.token、data.list.0.id），返回 (found, value)"""
+        current = data
+        for key in field_path.split('.'):
+            if isinstance(current, dict):
+                if key not in current:
+                    return False, None
+                current = current[key]
+            elif isinstance(current, list) and key.isdigit():
+                idx = int(key)
+                if idx < 0 or idx >= len(current):
+                    return False, None
+                current = current[idx]
+            else:
+                return False, None
+        return True, current
+
+    @staticmethod
+    def _apply_source_mapping_item(execution: SystemTaskExecution, system_task: SystemTask,
+                                   mapping_item: dict, raw_val: Any, merged: Dict[str, Any],
+                                   global_enums: Dict[str, List[dict]]) -> bool:
+        """将单个来源字段按映射配置写入目标参数，返回是否成功映射"""
+        source_field = mapping_item.get('source_field', '')
+        source_value = SystemTaskService._stringify_source_value(raw_val)
+        mode = (mapping_item.get('mode') or 'direct').lower()
+
+        if mode == 'enum':
+            # 枚举映射：来源字段值作为 key，匹配枚举参数的某个选项，取该选项的实际值映射到目标参数
+            enum_param = (mapping_item.get('enum_param') or '').strip()
+            target_param = (mapping_item.get('target_param') or enum_param).strip()
+            if not enum_param or not target_param:
+                return False
+            options = SystemTaskService._resolve_enum_options(system_task, enum_param, global_enums)
+            if not options:
+                execution.add_log(f'枚举映射跳过：未找到枚举参数 {enum_param} 的选项', 'warning')
+                return False
+            match_field = (mapping_item.get('match_field') or 'value').lower()
+            matched_value = None
+            matched_label = ''
+            for opt in options:
+                if not isinstance(opt, dict):
+                    continue
+                opt_value = '' if opt.get('value') is None else str(opt.get('value'))
+                opt_label = '' if opt.get('label') is None else str(opt.get('label'))
+                candidates = [opt_value, opt_label] if match_field == 'auto' \
+                    else ([opt_value] if match_field == 'value' else [opt_label])
+                if source_value in candidates:
+                    matched_value = opt_value
+                    matched_label = opt_label
+                    break
+            if matched_value is not None:
+                merged[target_param] = matched_value
+                execution.add_log(
+                    f'枚举映射：{source_field}={source_value} → 枚举参数 {enum_param} 选项'
+                    f'{matched_label or matched_value} → 参数 {target_param}={matched_value}'
+                )
+                return True
+            if mapping_item.get('fallback') not in (None, ''):
+                merged[target_param] = str(mapping_item.get('fallback'))
+                execution.add_log(
+                    f'枚举映射未匹配：{source_field}={source_value}，使用默认值 '
+                    f'{mapping_item.get("fallback")} → 参数 {target_param}', 'warning'
+                )
+                return True
+            execution.add_log(
+                f'枚举映射未匹配：{source_field}={source_value} 不在枚举参数 {enum_param} 的选项中，已跳过',
+                'warning'
+            )
+            return False
+
+        target_param = mapping_item.get('target_param', '')
+        if not target_param:
+            return False
+        merged[target_param] = source_value
+        return True
+
+    @staticmethod
+    def _resolve_param_source_from_api(execution: SystemTaskExecution, system_task: SystemTask,
+                                       params_values: Dict[str, Any],
+                                       visited_task_ids: set = None) -> Dict[str, Any]:
+        """执行参数来源API任务，并从其响应字段映射出当前任务参数"""
+        source_task_id = getattr(system_task, 'param_source_api_task_id', None)
+        if not source_task_id:
+            raise ValueError('参数来源API任务未配置')
+
+        visited = set(visited_task_ids or ())
+        if getattr(system_task, 'id', None):
+            visited.add(system_task.id)
+        if source_task_id in visited:
+            raise ValueError('参数来源API任务存在循环引用，请检查任务配置')
+
+        source_task = SystemTask.query.get(source_task_id)
+        if not source_task:
+            raise ValueError(f'参数来源API任务不存在(ID:{source_task_id})')
+        if source_task.task_type != 'api':
+            raise ValueError(f'参数来源任务不是API类型: {source_task.name}')
+        if not source_task.is_enabled:
+            raise ValueError(f'参数来源API任务已禁用: {source_task.name}')
+
+        execution.add_log(f'开始执行参数来源API任务[{source_task.name}]，获取动态参数')
+        db.session.commit()
+
+        source_execution = SystemTaskExecution(
+            execution_id=str(uuid.uuid4()),
+            system_task_id=source_task.id,
+            status='running',
+            task_type='api',
+            created_by=execution.created_by,
+            started_at=datetime.utcnow(),
+        )
+        source_execution.set_params_values(params_values)
+        source_execution.add_log(f'作为参数来源任务执行: {source_task.name}')
+        db.session.add(source_execution)
+        db.session.commit()
+
+        try:
+            SystemTaskService._execute_api(
+                source_execution, source_task,
+                dict(params_values) if params_values else {},
+                visited_task_ids=visited,
+            )
+        except Exception as exc:
+            try:
+                source_execution.status = 'failed'
+                source_execution.error_message = f'参数来源API执行失败: {str(exc)}'
+                source_execution.completed_at = datetime.utcnow()
+                source_execution.add_log(f'参数来源API执行失败: {str(exc)}', 'error')
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
+            raise ValueError(f'参数来源API任务[{source_task.name}]执行失败: {str(exc)}')
+
+        source_result = source_execution.get_result_data() or {}
+        if not source_result.get('success'):
+            err = source_execution.error_message or source_result.get('mapping_info') or 'API返回失败'
+            raise ValueError(f'参数来源API任务[{source_task.name}]返回失败: {err}')
+
+        response_raw = source_result.get('response_raw')
+        response_data = response_raw if isinstance(response_raw, (dict, list)) else source_result.get('response')
+        if response_data is None:
+            raise ValueError(f'参数来源API任务[{source_task.name}]无响应数据')
+        execution.add_log(f'参数来源API任务[{source_task.name}]执行成功，状态码: {source_result.get("status_code")}')
+
+        param_mapping = system_task.get_param_source_param_mapping()
+        merged = dict(params_values) if params_values else {}
+        if param_mapping:
+            mapped_count = 0
+            global_enums = SystemTaskService._get_global_enums()
+            for m in param_mapping:
+                source_field = (m.get('source_field') or '').strip()
+                if not source_field:
+                    continue
+                found, raw_val = SystemTaskService._extract_source_field(response_data, source_field)
+                if not found:
+                    execution.add_log(f'参数来源API响应中未找到字段: {source_field}', 'warning')
+                    continue
+                if SystemTaskService._apply_source_mapping_item(
+                    execution, system_task, m, raw_val, merged, global_enums
+                ):
+                    mapped_count += 1
+            execution.add_log(f'参数来源API任务执行成功，映射了 {mapped_count} 个参数')
+        else:
+            if not isinstance(response_data, dict):
+                raise ValueError('参数来源API响应不是JSON对象，无法自动合并字段，请配置字段映射')
+            merged.update({
+                k: SystemTaskService._stringify_source_value(v)
+                for k, v in response_data.items()
+            })
+            execution.add_log('参数来源API任务执行成功（无映射配置，自动合并所有字段）')
+        db.session.commit()
+        return merged
 
     @staticmethod
     def _get_global_enums() -> Dict[str, List[dict]]:
@@ -382,9 +539,12 @@ class SystemTaskService:
 
     @staticmethod
     def _resolve_runtime_params(execution: SystemTaskExecution, system_task: SystemTask,
-                                params_values: Dict[str, Any]) -> Dict[str, Any]:
-        """执行前解析参数：先跑参数来源脚本，再做参数级枚举映射"""
-        resolved = SystemTaskService._resolve_param_source(execution, system_task, params_values)
+                                params_values: Dict[str, Any],
+                                visited_task_ids: set = None) -> Dict[str, Any]:
+        """执行前解析参数：先跑参数来源（SQL脚本/API任务），再做参数级枚举映射"""
+        resolved = SystemTaskService._resolve_param_source(
+            execution, system_task, params_values, visited_task_ids
+        )
         return SystemTaskService._apply_param_enum_mapping(execution, system_task, resolved)
 
     @staticmethod
@@ -656,7 +816,7 @@ class SystemTaskService:
 
     @staticmethod
     def _execute_api(execution: SystemTaskExecution, system_task: SystemTask,
-                     params_values: Dict[str, Any]):
+                     params_values: Dict[str, Any], visited_task_ids: set = None):
         execution_id = execution.execution_id
         execution.progress = 10
         execution.add_log('执行API类型系统任务')
@@ -666,7 +826,9 @@ class SystemTaskService:
         if not system_task.api_url:
             raise ValueError('API地址未配置')
 
-        params_values = SystemTaskService._resolve_runtime_params(execution, system_task, params_values)
+        params_values = SystemTaskService._resolve_runtime_params(
+            execution, system_task, params_values, visited_task_ids
+        )
         execution.progress = 15
         db.session.commit()
         update_execution_progress(execution_id, 15, '参数已就绪，准备API请求')
