@@ -23,7 +23,7 @@
 
 <!-- 徽章 -->
 <p>
-  <img src="https://img.shields.io/badge/version-2.7.14-blue?style=flat-square" alt="version" />
+  <img src="https://img.shields.io/badge/version-2.7.17-blue?style=flat-square" alt="version" />
   <img src="https://img.shields.io/badge/python-3.10+-yellow?style=flat-square&logo=python&logoColor=white" alt="python" />
   <img src="https://img.shields.io/badge/vue-3-green?style=flat-square&logo=vuedotjs&logoColor=white" alt="vue" />
   <img src="https://img.shields.io/badge/flask-black?style=flat-square&logo=flask&logoColor=white" alt="flask" />
@@ -132,6 +132,17 @@
 - 按月分表场景：`SELECT * FROM transaction_{{ m }}`
 - 支持日期范围、文本、数字变量类型
 - 自动渲染并执行
+
+</details>
+
+<details>
+<summary><strong>🧪 系统任务 API 占位符函数</strong> — 接口参数支持随机数、截取、哈希等函数</summary>
+
+- 适用范围：系统任务「API 接口」类型的 API 地址、请求头、请求体、表单字段、加签密钥
+- 生成类：`{{random(6)}}` 6 位随机数字（首位非 0）、`{{random(6, 'digits')}}` 允许前导 0、`{{random(8, 'alnum')}}` 字母数字、`{{random(8, 'hex')}}` 十六进制、`{{random_int(1000, 9999)}}`、`{{uuid()}}` / `{{uuid_hex()}}`、`{{timestamp()}}` / `{{timestamp_ms()}}`、`{{now('%Y%m%d%H%M%S')}}`
+- 参数处理（管道 `{{param | 函数}}` 或调用 `{{函数(param, ...)}}`）：`left(6)` / `first(6)` / `take(6)` 前 N 位、`right(4)` / `last(4)` 后 N 位、`substr(0, 6)` 子串（起始可为负）、`upper` / `lower` / `trim` / `length`、`md5` / `sha256` / `base64` / `urlencode`、`default('x')`、`pad_left(6, '0')` / `pad_right(6, ' ')`、`replace('a', 'b')`
+- 支持链式调用 `{{param | trim | left(6)}}` 与嵌套 `{{upper(substr(param, 0, 4))}}`；未知参数占位符保持原样，非法函数调用会明确报错
+- 覆盖直连、SSH 跳板机、批量执行、AI 同步执行及混合工作流调用路径；前端参数配置区提供「查看全部函数」说明弹层
 
 </details>
 
@@ -455,6 +466,7 @@ WHERE merchant_id = :value
 
 | 日期 | 版本 | 内容 |
 |------|------|------|
+| 2026-12-18 | v2.7.17 | 系统任务 **API 类型参数占位符支持函数**：新增 `backend/app/utils/placeholder_functions.py` 安全渲染器（手写解析器，不使用 eval），支持在 API 地址、请求头、请求体、表单字段、加签密钥中使用 `{{函数}}` 与 `{{param | 函数}}` 两种写法。① **生成类**：`random(n)` / `random_num(n)` 生成 n 位随机数字（首位非 0），`random(n, 'digits' | 'alnum' | 'alpha' | 'alpha_lower' | 'alpha_upper' | 'hex' | 'hex_upper')`、`random_digits(n)`、`random_str(n)`、`random_int(min, max)`、`uuid()`、`uuid_hex()`、`timestamp()`、`timestamp_ms()`、`now(fmt)`；② **参数处理**：`substr(start, length?)`、`left/first/take(n)`、`right/last(n)`、`upper`、`lower`、`trim`、`length`、`md5`、`sha256`、`base64`、`urlencode`、`default(fallback)`、`pad_left/pad_right(width, fill)`、`replace(old, new)`，支持链式 `|` 与嵌套调用；③ **兼容与安全**：普通 `{{param}}` 行为不变，未知参数占位符保持原样，参数名含点/横线/中文时优先精确匹配，非法函数调用抛出明确错误；④ **接入范围**：`_prepare_api_request`（直连/SSH/批量）、`execute_api_sync`（AI 同步执行）、`_resolve_sign_secret`（加签密钥）统一走渲染器，请求头也支持占位符替换并正确从 query 参数中去重；无参数时生成类占位符仍可渲染。⑤ **前端**：系统任务参数配置区新增占位符函数提示与「查看全部函数」弹层。渲染器用例（随机数/截取/哈希/链式/嵌套/未知占位符保留/非法函数报错）与 `_prepare_api_request` 集成用例全部通过，后端 `py_compile`、前端 `vite build` 均通过 |
 | 2026-11-25 | v2.7.16 | AI 对话**最大工具调用轮次改为按 Agent 配置**：原先 `ai_routes.py` 中硬编码 `MAX_TOOL_ROUNDS = 8`，现新增 `ai_agents.max_tool_rounds` 字段（默认 8，范围 1-50，启动时自动加列并回填默认值），流式对话创建工具循环时读取当前 Agent 配置（未指定 Agent 时回退默认 Agent，再回退 8）；Agent 管理界面新增「最大工具调用轮次」输入项（1-50，仅整数），创建/更新接口校验该字段，非法或越界回退默认 8。后端 `py_compile`、前端 `vite build` 均通过 |
 | 2026-11-25 | v2.7.15 | 监督者裁决全面改为 fail-closed，修复误批路径：① 新增 `_extract_first_json_object` 花括号配平扫描替代贪婪正则 `\{[\s\S]*\}`（贪婪会从首个 `{` 吞到最后一个 `}`，遇多段 JSON/正文花括号直接解析失败），截断或解析失败返回 None；② 对话复核 `_parse_verdict` 默认值由 approved 改为 flag_human，空输出/截断 JSON/未知文本/格式错误均转人工，approved 只能来自合法 JSON 的 verdict 字段，关键词兜底仅保留转人工与返工方向；③ 风险门禁 `_parse_tool_eval` 只接受布尔 `approved`，修复 `bool("false")==True` 及裸 `approved` 关键词命中截断串 `{"approved": false` 导致误放行的问题，解析失败默认不执行；④ 复核调用异常不再「按通过处理」，改为写 flag_human 复核记录并发 flagged 事件；⑤ 工单文本验收改为「开头标记优先 + 否定优先」（修复"未通过验收"命中"通过验收"被自动关闭），无有效裁决保持原状态转人工；⑥ 强制收尾语义修正：`_finalize_processed(force=True)` 不再写"已通过监督者验收"，轮次耗尽强制结束追加 `【未验收·轮次耗尽】` 标记并改发"待核实"通知；⑦ 前置评估由子串包含改为开头标记匹配，避免"尚未执行完成，需要验收"被误判。后端 `py_compile` 通过，解析器契约用例全部通过 |
 | 2026-11-24 | v2.7.14 | 查询任务**去掉独立的「选择查询选项」步骤**，流程由 4 步精简为 3 步：① 上传文件与选择查询任务 → ② 配置选项 → ③ 执行查询。文件解析完成后即在上传区下方显示「选择查询任务」，无需再点下一步；同时支持**同列文件按组合共用一次选择**——按已勾选工作表的列签名（忽略大小写/空格/顺序）自动分组，列一致的文件归为一组只选一次，列不一致时每组分别选择，组内选择自动同步到全部文件；切换标签自动清理不属于新标签的已选项，提供「全选 / 全不选」；勾选工作表变化导致分组变化时自动重新预填智能匹配结果，减少上传后的一次额外点击。前端 `vite build` 通过，后端未改动 |

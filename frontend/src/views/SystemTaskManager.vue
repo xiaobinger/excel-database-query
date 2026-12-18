@@ -631,7 +631,7 @@
                 <i class="fas fa-unlink"></i> 去转义
               </el-button>
             </div>
-            <el-input v-model="form.api_body" type="textarea" :rows="4" placeholder='请求体模板，可使用 {{param_name}} 作为参数占位符' />
+            <el-input v-model="form.api_body" type="textarea" :rows="4" placeholder='请求体模板，可使用 {{param_name}} 作为参数占位符，也支持 {{random(6)}} 等函数' />
           </el-form-item>
           <el-form-item label="超时时间(秒)">
             <el-input-number v-model="form.api_timeout" :min="1" :max="300" />
@@ -697,6 +697,32 @@
           <el-form-item label="参数配置">
             <div class="param-hint" style="margin-bottom: 8px; color: #909399; font-size: 12px;">
               枚举类型参数常用于环境切换：在API地址中使用 <code v-pre>{{param_name}}</code> 占位符引用参数值，枚举的 value 即可作为不同环境的 BaseUrl。可在「枚举参数」中预设可复用的枚举列表。枚举参数还可选择已有参数作为 key，执行时取该参数值自动映射枚举选项的实际值。列表类型用于 <code>IN (:param)</code> 子句，执行时传入多个值。
+            </div>
+            <div v-if="form.task_type === 'api'" class="param-hint" style="margin-bottom: 8px; color: #909399; font-size: 12px; line-height: 1.7;">
+              接口占位符（API地址 / 请求头 / 请求体 / 表单字段 / 加签密钥）支持函数，如
+              <code v-pre>{{random(6)}}</code> 6位随机数、
+              <code v-pre>{{param | left(6)}}</code> 截取前6位、
+              <code v-pre>{{param | right(4)}}</code> 截取后4位、
+              <code v-pre>{{param | substr(0, 6)}}</code> 截取子串、
+              <code v-pre>{{timestamp()}}</code> 时间戳。
+              <el-popover placement="top-start" :width="640" trigger="click">
+                <template #reference>
+                  <el-button type="primary" link size="small" style="vertical-align: baseline;">查看全部函数</el-button>
+                </template>
+                <div style="font-size: 12px; line-height: 1.8; color: #606266;">
+                  <div style="font-weight: 600; color: #303133; margin-bottom: 4px;">生成类函数</div>
+                  <div><code v-pre>{{random(6)}}</code> 6位随机数字（首位非0）；<code v-pre>{{random(6, 'digits')}}</code> 允许前导0</div>
+                  <div><code v-pre>{{random(8, 'alnum')}}</code> 字母数字；类型还支持 <code v-pre>'alpha'</code>、<code v-pre>'alpha_lower'</code>、<code v-pre>'alpha_upper'</code>、<code v-pre>'hex'</code>、<code v-pre>'hex_upper'</code></div>
+                  <div><code v-pre>{{random_int(1000, 9999)}}</code> 区间随机整数；<code v-pre>{{uuid()}}</code> / <code v-pre>{{uuid_hex()}}</code> UUID</div>
+                  <div><code v-pre>{{timestamp()}}</code> 秒级时间戳；<code v-pre>{{timestamp_ms()}}</code> 毫秒级时间戳；<code v-pre>{{now('%Y%m%d%H%M%S')}}</code> 当前时间</div>
+                  <div style="font-weight: 600; color: #303133; margin: 8px 0 4px;">参数处理函数（管道 <code v-pre>{{param | 函数}}</code> 或调用 <code v-pre>{{函数(param, ...)}}</code>）</div>
+                  <div><code v-pre>left(6)</code> / <code v-pre>first(6)</code> / <code v-pre>take(6)</code> 截取前N位；<code v-pre>right(4)</code> / <code v-pre>last(4)</code> 截取后N位</div>
+                  <div><code v-pre>substr(0, 6)</code> 从索引0截取6位（起始索引可为负数）；<code v-pre>replace('a', 'b')</code> 替换</div>
+                  <div><code v-pre>upper</code> / <code v-pre>lower</code> / <code v-pre>trim</code> / <code v-pre>length</code>；<code v-pre>md5</code> / <code v-pre>sha256</code> / <code v-pre>base64</code> / <code v-pre>urlencode</code></div>
+                  <div><code v-pre>default('默认值')</code> 空值时取默认值；<code v-pre>pad_left(6, '0')</code> / <code v-pre>pad_right(6, ' ')</code> 补位</div>
+                  <div style="margin-top: 6px; color: #909399;">支持链式调用：<code v-pre>{{param | trim | left(6)}}</code>，也支持嵌套：<code v-pre>{{upper(substr(param, 0, 4))}}</code></div>
+                </div>
+              </el-popover>
             </div>
             <div v-for="(param, idx) in form.params_config" :key="idx" class="param-row">
               <el-input v-model="param.name" placeholder="参数名" style="width: 140px" />

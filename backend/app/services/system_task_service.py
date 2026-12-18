@@ -20,6 +20,7 @@ from app.models.script import Script
 from app.models.system_task import SystemTask, SystemTaskExecution
 from app.utils.db_connector import DatabaseConnector
 from app.utils.helpers import beijing_isoformat
+from app.utils.placeholder_functions import render_placeholder_text
 from app.utils.sql_validator import SQLValidator
 
 logger = logging.getLogger(__name__)
@@ -387,16 +388,13 @@ class SystemTaskService:
         return SystemTaskService._apply_param_enum_mapping(execution, system_task, resolved)
 
     @staticmethod
-    def _resolve_sign_secret(sign_key: str, params_values: Dict[str, Any]) -> str:
-        """解析加签密钥中的参数占位符，如 {{app_secret}}"""
+    def _resolve_sign_secret(sign_key: str, params_values: Dict[str, Any],
+                             used_params: set = None) -> str:
+        """解析加签密钥中的参数占位符，如 {{app_secret}}，支持占位符函数"""
         secret = '' if sign_key is None else str(sign_key)
-        if not secret or not params_values or '{{' not in secret:
+        if not secret or '{{' not in secret:
             return secret
-        for key, val in params_values.items():
-            placeholder = f'{{{{{key}}}}}'
-            if placeholder in secret:
-                secret = secret.replace(placeholder, '' if val is None else str(val))
-        return secret
+        return render_placeholder_text(secret, params_values or {}, used_params)
 
     @staticmethod
     def _split_sql_statements(sql: str) -> List[str]:
@@ -768,29 +766,23 @@ class SystemTaskService:
         used_param_keys = set()
 
         def fill_placeholders(value: Any) -> str:
-            """替换 {{param}} 占位符，并记录已使用的参数"""
+            """替换 {{param}} / {{函数表达式}} 占位符，并记录已使用的参数"""
             text = '' if value is None else str(value)
-            if not params_values or not text:
+            if not text or '{{' not in text:
                 return text
-            for key, val in params_values.items():
-                placeholder = f'{{{{{key}}}}}'
-                if placeholder in text:
-                    text = text.replace(placeholder, str(val))
-                    used_param_keys.add(key)
-            return text
+            return render_placeholder_text(text, params_values or {}, used_param_keys)
 
         body = fill_placeholders(body)
         url = fill_placeholders(url)
         for field in form_fields:
             field['value'] = fill_placeholders(field.get('value'))
+        headers = {k: fill_placeholders(v) for k, v in headers.items()}
 
         # 加签密钥支持参数占位符（如 {{app_secret}}），解析后参与签名
         sign_key_template = system_task.sign_key or ''
-        sign_secret = SystemTaskService._resolve_sign_secret(sign_key_template, params_values)
-        if sign_key_template and params_values:
-            for key in params_values:
-                if f'{{{{{key}}}}}' in sign_key_template:
-                    used_param_keys.add(key)
+        sign_secret = SystemTaskService._resolve_sign_secret(
+            sign_key_template, params_values, used_param_keys
+        )
 
         # 从request_params中移除已用于URL/body替换的参数，避免重复附加
         for key in used_param_keys:
@@ -2118,29 +2110,19 @@ class SystemTaskService:
         # 已用于URL/body占位符替换的参数名集合（这些参数不应再作为query/form重复附加）
         used_param_keys = set()
 
-        # Replace placeholders in body {{param}}
-        if body and params_values:
-            for key, val in params_values.items():
-                placeholder = f'{{{{{key}}}}}'
-                if placeholder in body:
-                    body = body.replace(placeholder, str(val))
-                    used_param_keys.add(key)
-
-        # Replace placeholders in url
-        if params_values:
-            for key, val in params_values.items():
-                placeholder = f'{{{{{key}}}}}'
-                if placeholder in url:
-                    url = url.replace(placeholder, str(val))
-                    used_param_keys.add(key)
+        # Replace placeholders in body/url/headers {{param}} / {{函数表达式}}
+        body = render_placeholder_text(body, params_values or {}, used_param_keys)
+        url = render_placeholder_text(url, params_values or {}, used_param_keys)
+        headers = {
+            k: render_placeholder_text(v, params_values or {}, used_param_keys)
+            for k, v in headers.items()
+        }
 
         # 加签密钥支持参数占位符（如 {{app_secret}}），解析后参与签名
         sign_key_template = system_task.sign_key or ''
-        sign_secret = SystemTaskService._resolve_sign_secret(sign_key_template, params_values)
-        if sign_key_template and params_values:
-            for key in params_values:
-                if f'{{{{{key}}}}}' in sign_key_template:
-                    used_param_keys.add(key)
+        sign_secret = SystemTaskService._resolve_sign_secret(
+            sign_key_template, params_values, used_param_keys
+        )
 
         # 从request_params中移除已用于URL/body替换的参数，避免重复附加
         for key in used_param_keys:
