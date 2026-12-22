@@ -604,6 +604,30 @@ function notifyFileReady(op) {
   }
 }
 
+/** 私信或被 @ 时，宠物同步气泡提醒并跳一跳。 */
+function notifyImMessage(item) {
+  if (chatVisible.value || document.hidden) return
+  clearIdleChat()
+  flashMood('alert', 5200)
+  const kind = item?.kind === 'mention' ? '在群里 @ 了你' : '给你发来私信'
+  const preview = String(item?.preview || '').slice(0, 28)
+  idleChat.value = `🔔 ${item?.senderName || '有同事'}${kind}：${preview}`
+  idleAnim.value = 'idle-hop'
+  if (idleHideTimer) clearTimeout(idleHideTimer)
+  idleHideTimer = setTimeout(() => {
+    idleChat.value = ''
+    idleAnim.value = ''
+    idleHideTimer = null
+  }, 6500)
+  const el = petRef.value
+  if (el && el.animate) {
+    el.animate(
+      [{ transform: 'translateY(0)' }, { transform: 'translateY(-14px)' }, { transform: 'translateY(0)' }],
+      { duration: 620, easing: 'ease-out' }
+    )
+  }
+}
+
 /** 任务完成庆祝：蹦起来 + 兴奋表情 + 恢复闲时排程 */
 function celebrateTaskDone() {
   if (chatVisible.value || document.hidden) {
@@ -678,6 +702,7 @@ onMounted(() => {
   window.addEventListener('mousemove', onMouseMove, { passive: true })
   const offOp = onPetEvent('operation', runPeek)
   const offReady = onPetEvent('file_ready', notifyFileReady)
+  const offImNotify = onPetEvent('im_notify', notifyImMessage)
   const offStart = onPetEvent('chat_start', () => { chatWorking.value = true })
   const offEnd = onPetEvent('chat_end', (payload) => {
     if (!chatWorking.value) return
@@ -689,7 +714,7 @@ onMounted(() => {
     }
     celebrateTaskDone()
   })
-  eventCleanups.push(offOp, offReady, offStart, offEnd)
+  eventCleanups.push(offOp, offReady, offImNotify, offStart, offEnd)
   scheduleIdle()
 })
 

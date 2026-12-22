@@ -12,6 +12,10 @@ class ImConversation(db.Model):
     name = db.Column(db.String(120), comment='群聊名称')
     pair_key = db.Column(db.String(64), unique=True, comment='私聊唯一键 min_id:max_id')
     owner_id = db.Column(db.Integer, comment='群主ID')
+    announcement = db.Column(db.Text, default='', comment='群公告')
+    announcement_pinned = db.Column(db.Boolean, default=False, comment='群公告是否置顶')
+    announcement_at = db.Column(db.DateTime, nullable=True, comment='公告更新时间')
+    announcement_by = db.Column(db.Integer, nullable=True, comment='公告发布人ID')
     last_message_id = db.Column(db.Integer, default=0)
     last_message_at = db.Column(db.DateTime, default=datetime.utcnow)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
@@ -24,6 +28,10 @@ class ImConversation(db.Model):
             'name': self.name or '',
             'pair_key': self.pair_key,
             'owner_id': self.owner_id,
+            'announcement': self.announcement or '',
+            'announcement_pinned': bool(self.announcement_pinned),
+            'announcement_at': beijing_isoformat(self.announcement_at),
+            'announcement_by': self.announcement_by,
             'last_message_id': self.last_message_id or 0,
             'last_message_at': beijing_isoformat(self.last_message_at),
             'created_at': beijing_isoformat(self.created_at),
@@ -39,7 +47,10 @@ class ImConversationMember(db.Model):
     id = db.Column(db.Integer, primary_key=True, autoincrement=True)
     conversation_id = db.Column(db.Integer, db.ForeignKey('im_conversations.id'), nullable=False, index=True)
     user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
-    role = db.Column(db.String(20), default='member', comment='owner/member')
+    role = db.Column(db.String(20), default='member', comment='owner/admin/member')
+    nickname = db.Column(db.String(120), default='', comment='我在本群的显示昵称')
+    admin_muted = db.Column(db.Boolean, default=False, comment='是否被永久禁言')
+    mute_until = db.Column(db.DateTime, nullable=True, comment='限时禁言截止时间')
     last_read_message_id = db.Column(db.Integer, default=0)
     is_pinned = db.Column(db.Boolean, default=False)
     is_muted = db.Column(db.Boolean, default=False)
@@ -115,3 +126,51 @@ class ImStarContact(db.Model):
     user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
     contact_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class ImMessageHidden(db.Model):
+    """成员删除消息仅对自己不可见，不影响其他成员。"""
+    __tablename__ = 'im_message_hidden'
+    __table_args__ = (
+        db.UniqueConstraint('message_id', 'user_id', name='uq_im_hidden_message_user'),
+    )
+
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    message_id = db.Column(db.Integer, db.ForeignKey('im_messages.id'), nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class ImGroupBot(db.Model):
+    """群专属 AI 机器人配置，仅系统超级管理员可在所在群维护。"""
+    __tablename__ = 'im_group_bots'
+
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    conversation_id = db.Column(db.Integer, db.ForeignKey('im_conversations.id'), unique=True, nullable=False)
+    name = db.Column(db.String(120), default='AI 助手', nullable=False)
+    avatar = db.Column(db.String(255), default='')
+    personality = db.Column(db.String(500), default='')
+    speaking_style = db.Column(db.String(500), default='')
+    proactive_enabled = db.Column(db.Boolean, default=False)
+    proactive_probability = db.Column(db.Integer, default=20)
+    cooldown_minutes = db.Column(db.Integer, default=10)
+    last_replied_at = db.Column(db.DateTime, nullable=True)
+    created_by = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'conversation_id': self.conversation_id,
+            'name': self.name or 'AI 助手',
+            'avatar': self.avatar or '',
+            'personality': self.personality or '',
+            'speaking_style': self.speaking_style or '',
+            'proactive_enabled': bool(self.proactive_enabled),
+            'proactive_probability': self.proactive_probability or 0,
+            'cooldown_minutes': self.cooldown_minutes or 0,
+            'last_replied_at': beijing_isoformat(self.last_replied_at),
+            'created_by': self.created_by,
+            'created_at': beijing_isoformat(self.created_at),
+        }

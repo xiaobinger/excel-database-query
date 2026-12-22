@@ -22,10 +22,16 @@ from app.models.dashboard import DashboardQuickQuery
 from app.models.login_log import LoginLog
 from app.models.operation_log import OperationLog
 from app.models.workflow import Workflow, WorkflowRun, WorkflowRunNode
+from app.models.im import (
+    ImConversation, ImConversationMember, ImMessage, ImPresence, ImStarContact,
+    ImMessageHidden, ImGroupBot,
+)
 
 __all__ = ['SshConfig', 'DatabaseConnection', 'Script', 'QueryTask', 'Company', 'Department', 'Role', 'User',
            'SystemConfig', 'AutoExportTask', 'AiConfig', 'AiStrategy', 'UserBehavior', 'AiSkill', 'SystemTaskBatch',
            'AiChat', 'AiChatMessage', 'BusinessSystem', 'SystemTask', 'SystemTaskExecution', 'ToolMemory',
            'Ticket', 'TicketComment', 'PayConfig', 'PayFlowTemplate', 'PayFlowExecution', 'PayFlowNodeExecution',
            'DashboardQuickQuery', 'LoginLog', 'OperationLog',
-           'Workflow', 'WorkflowRun', 'WorkflowRunNode']
+           'Workflow', 'WorkflowRun', 'WorkflowRunNode',
+           'ImConversation', 'ImConversationMember', 'ImMessage', 'ImPresence',
+           'ImStarContact', 'ImMessageHidden', 'ImGroupBot']

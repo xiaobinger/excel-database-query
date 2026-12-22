@@ -113,6 +113,7 @@ def get_im_settings(user):
         'current_user_id': user.id,
         'current_user_name': user.display_name or user.username,
         'current_user_avatar': user.avatar or '',
+        'current_user_is_admin': bool(user.is_admin()),
     }
 
 

@@ -111,6 +111,19 @@
               </div>
             </header>
 
+            <div
+              v-if="store.activeConversation.type === 'group' && store.activeConversation.announcement && store.activeConversation.announcement_pinned"
+              class="im-announcement-banner"
+              @click="openAnnouncementDialog"
+            >
+              <i class="fas fa-bullhorn"></i>
+              <span>群公告：{{ store.activeConversation.announcement }}</span>
+              <i class="fas fa-chevron-right"></i>
+            </div>
+            <div v-if="activeMuted" class="im-muted-banner">
+              <i class="fas fa-ban"></i> 您已被群主或管理员禁言，暂不能发送消息
+            </div>
+
             <div ref="messageScrollRef" class="im-messages" @scroll="onMessageScroll">
               <div v-if="store.hasMoreMap[store.activeId]" class="im-load-older">
                 <el-button text size="small" :loading="store.loadingOlder" @click="store.loadOlderMessages(store.activeId)">
@@ -140,7 +153,7 @@
                 <template v-else>
                   <div v-if="!msg.is_mine" class="im-msg-avatar">
                     <img v-if="msg.sender_avatar" :src="avatarSrc(msg.sender_avatar)" alt="" />
-                    <i v-else class="fas fa-user"></i>
+                    <i v-else class="fas" :class="msg.msg_type === 'ai' ? 'fa-robot' : 'fa-user'"></i>
                   </div>
                   <div class="im-msg-body">
                     <div v-if="!msg.is_mine" class="im-msg-sender">{{ msg.sender_name || '用户' }}</div>
@@ -205,7 +218,7 @@
                       <!-- 文本 / AI -->
                       <template v-else>
                         <div class="im-msg-text" :class="{ ai: msg.msg_type === 'ai' }">
-                          <template v-if="msg.msg_type === 'text'">
+                          <template v-if="['text', 'ai'].includes(msg.msg_type)">
                             <span
                               v-for="(seg, si) in textSegments(msg)"
                               :key="si"
@@ -228,6 +241,19 @@
                     </el-button>
                     <el-button text size="small" title="多选" @click.stop="enterSelectMode([msg])">
                       <i class="fas fa-check-square"></i>
+                    </el-button>
+                    <el-button text size="small" title="删除（仅自己不可见）" @click.stop="handleDeleteMessage(msg, false)">
+                      <i class="far fa-trash-alt"></i>
+                    </el-button>
+                    <el-button
+                      v-if="canPhysicallyDelete(msg)"
+                      text
+                      size="small"
+                      type="danger"
+                      title="彻底删除（所有人不可见）"
+                      @click.stop="handleDeleteMessage(msg, true)"
+                    >
+                      <i class="fas fa-trash"></i>
                     </el-button>
                     <el-button
                       v-if="msg.is_mine && canRecall(msg)"
@@ -292,6 +318,13 @@
                       <i class="fas fa-bullhorn"></i> 所有人
                     </div>
                     <div
+                      v-if="store.activeConversation.bot"
+                      class="im-mention-item im-mention-bot"
+                      @click="insertMention(store.activeConversation.bot.name)"
+                    >
+                      <i class="fas fa-robot"></i> {{ store.activeConversation.bot.name }}（AI）
+                    </div>
+                    <div
                       v-for="m in mentionCandidates"
                       :key="m.id"
                       class="im-mention-item"
@@ -329,13 +362,14 @@
               <div class="im-composer-box">
                 <el-input
                   v-model="draft"
+                  :disabled="activeMuted"
                   type="textarea"
                   :rows="3"
                   resize="none"
-                  placeholder="输入消息，Enter 发送，Shift+Enter 换行；输入 @AI 可召唤 AI 助手"
+                  :placeholder="activeMuted ? '您已被禁言' : composerPlaceholder"
                   @keydown="onComposerKeydown"
                 />
-                <el-button type="primary" :loading="store.sending" :disabled="!draft.trim()" @click="sendDraft">
+                <el-button type="primary" :loading="store.sending" :disabled="activeMuted || !draft.trim()" @click="sendDraft">
                   <i class="fas fa-paper-plane"></i> 发送
                 </el-button>
               </div>
@@ -383,6 +417,12 @@
         <div v-if="convMenu.visible" class="im-ctx-menu" :style="{ left: convMenu.x + 'px', top: convMenu.y + 'px' }">
           <button type="button" @click="ctxTogglePin">{{ convMenu.conv?.is_pinned ? '取消置顶' : '置顶会话' }}</button>
           <button type="button" @click="ctxToggleMute">{{ convMenu.conv?.is_muted ? '取消免打扰' : '消息免打扰' }}</button>
+          <template v-if="convMenu.conv?.type === 'group'">
+            <button type="button" @click="ctxRenameGroup">修改群名称</button>
+            <button type="button" @click="ctxSetNickname">我的群昵称</button>
+            <button type="button" class="danger" @click="ctxLeaveGroup">退出群聊</button>
+            <button v-if="convMenu.conv?.my_role === 'owner'" type="button" class="danger" @click="ctxDisbandGroup">解散群聊</button>
+          </template>
         </div>
       </Teleport>
 
@@ -412,27 +452,56 @@
       </el-dialog>
 
       <!-- 群成员管理 -->
-      <el-dialog v-model="memberDialogVisible" title="群成员管理" width="560px" append-to-body>
+      <el-dialog v-model="memberDialogVisible" title="群聊管理" width="680px" append-to-body>
+        <div class="im-group-tools">
+          <el-button size="small" @click="renameGroup"><i class="fas fa-edit"></i> 修改群名称</el-button>
+          <el-button size="small" @click="setMyNickname"><i class="fas fa-id-badge"></i> 我的群昵称</el-button>
+          <el-button size="small" @click="openAnnouncementDialog"><i class="fas fa-bullhorn"></i> 群公告</el-button>
+          <el-button v-if="isSystemAdmin" size="small" type="warning" @click="openBotDialog"><i class="fas fa-robot"></i> AI 机器人</el-button>
+        </div>
+        <div v-if="store.activeConversation?.bot" class="im-bot-summary">
+          <i class="fas fa-robot"></i>
+          <span>{{ store.activeConversation.bot.name }}</span>
+          <span class="im-bot-personality">{{ store.activeConversation.bot.personality || '群内 AI 助手' }}</span>
+          <el-tag v-if="store.activeConversation.bot.proactive_enabled" size="small" type="success">主动参与 {{ store.activeConversation.bot.proactive_probability }}%</el-tag>
+        </div>
         <div v-if="groupMembers.length" class="im-member-list">
           <div v-for="m in groupMembers" :key="m.id" class="im-member-item">
             <div class="im-contact-main">
-              <div class="im-contact-name">{{ m.display_name }}</div>
-              <div class="im-contact-sub">{{ m.role_name || '员工' }}<span v-if="m.id === currentUserId">（我）</span></div>
+              <div class="im-contact-name">
+                {{ m.display_name }}
+                <span v-if="m.nickname && m.nickname !== m.original_name" class="im-member-nickname">{{ m.nickname }}</span>
+              </div>
+              <div class="im-contact-sub">
+                {{ m.original_name || m.role_name || '员工' }}<span v-if="m.id === currentUserId">（我）</span>
+                <span v-if="m.is_muted_by_admin" class="im-member-muted">已禁言{{ muteText(m) }}</span>
+              </div>
             </div>
-            <el-tag size="small" type="info">{{ m.role === 'owner' ? '群主' : '成员' }}</el-tag>
-            <el-button
-              v-if="store.activeConversation?.my_role === 'owner' && m.id !== currentUserId"
-              text
-              size="small"
-              type="danger"
-              @click="removeMember(m.id)"
-            >
-              移除
-            </el-button>
+            <el-tag size="small" :type="m.role === 'owner' ? 'danger' : (m.role === 'admin' ? 'warning' : 'info')">
+              {{ roleLabel(m.role) }}
+            </el-tag>
+            <div class="im-member-actions">
+              <el-button
+                v-if="store.activeConversation?.my_role === 'owner' && m.role !== 'owner'"
+                text size="small" type="primary" @click="toggleAdmin(m)"
+              >{{ m.role === 'admin' ? '取消管理' : '设为管理' }}</el-button>
+              <el-button
+                v-if="canManageMember(m)"
+                text size="small" type="warning" @click="openMuteDialog(m)"
+              >{{ m.is_muted_by_admin ? '禁言设置' : '禁言' }}</el-button>
+              <el-button
+                v-if="canManageMember(m)"
+                text size="small" type="danger" @click="removeMember(m.id)"
+              >移除</el-button>
+              <el-button
+                v-if="store.activeConversation?.my_role === 'owner' && m.role !== 'owner'"
+                text size="small" @click="openTransferDialog(m, false)"
+              >转让群主</el-button>
+            </div>
           </div>
         </div>
         <div v-else class="im-empty-small">暂无成员信息</div>
-        <div class="im-member-add">
+        <div v-if="store.activeConversation?.can_manage_group" class="im-member-add">
           <el-select v-model="newMemberIds" multiple filterable placeholder="添加新成员" style="width: 100%">
             <el-option
               v-for="c in addableContacts"
@@ -443,6 +512,84 @@
           </el-select>
           <el-button type="primary" :disabled="!newMemberIds.length" :loading="addingMembers" @click="addGroupMembers">添加</el-button>
         </div>
+        <template #footer>
+          <div class="im-group-footer">
+            <div>
+              <el-button v-if="store.activeConversation?.my_role === 'owner'" size="small" @click="openTransferDialog(null, true)">转让并退出</el-button>
+              <el-button size="small" type="warning" plain @click="leaveCurrentGroup">退出群聊</el-button>
+            </div>
+            <el-button v-if="store.activeConversation?.my_role === 'owner'" size="small" type="danger" @click="disbandCurrentGroup">解散群聊</el-button>
+          </div>
+        </template>
+      </el-dialog>
+
+      <!-- 禁言设置 -->
+      <el-dialog v-model="muteDialogVisible" :title="`禁言设置 · ${muteTarget?.display_name || ''}`" width="420px" append-to-body>
+        <el-radio-group v-model="muteMinutes" class="im-mute-options">
+          <el-radio :value="10">10 分钟</el-radio>
+          <el-radio :value="60">1 小时</el-radio>
+          <el-radio :value="1440">1 天</el-radio>
+          <el-radio :value="10080">7 天</el-radio>
+          <el-radio :value="-1">永久禁言</el-radio>
+        </el-radio-group>
+        <template #footer>
+          <el-button v-if="muteTarget?.is_muted_by_admin" @click="confirmMute(true)">解除禁言</el-button>
+          <el-button @click="muteDialogVisible = false">取消</el-button>
+          <el-button type="primary" @click="confirmMute(false)">确定</el-button>
+        </template>
+      </el-dialog>
+
+      <!-- 转让群主 -->
+      <el-dialog v-model="transferDialogVisible" title="转让群主" width="440px" append-to-body>
+        <el-form label-width="90px">
+          <el-form-item label="新群主">
+            <el-select v-model="transferTargetId" filterable placeholder="选择其他群成员" style="width: 100%">
+              <el-option v-for="m in transferCandidates" :key="m.id" :label="m.display_name" :value="m.id" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="转让后">
+            <el-checkbox v-model="transferLeave">退出群聊</el-checkbox>
+          </el-form-item>
+        </el-form>
+        <template #footer>
+          <el-button @click="transferDialogVisible = false">取消</el-button>
+          <el-button type="primary" :disabled="!transferTargetId" @click="confirmTransfer">确定转让</el-button>
+        </template>
+      </el-dialog>
+
+      <!-- 群公告 -->
+      <el-dialog v-model="announcementDialogVisible" title="群公告" width="560px" append-to-body>
+        <el-input
+          v-model="announcementForm.content" type="textarea" :rows="7" maxlength="5000" show-word-limit
+          :readonly="!store.activeConversation?.can_manage_group" placeholder="填写群公告，所有群成员均可查看"
+        />
+        <div v-if="store.activeConversation?.can_manage_group" class="im-announcement-pin">
+          <el-checkbox v-model="announcementForm.is_pinned">置顶群公告</el-checkbox>
+        </div>
+        <template #footer>
+          <el-button @click="announcementDialogVisible = false">关闭</el-button>
+          <el-button v-if="store.activeConversation?.can_manage_group" type="primary" @click="saveAnnouncement">发布公告</el-button>
+        </template>
+      </el-dialog>
+
+      <!-- 群 AI 机器人：仅系统超级管理员可见 -->
+      <el-dialog v-model="botDialogVisible" title="群 AI 机器人" width="600px" append-to-body>
+        <el-form label-width="105px">
+          <el-form-item label="机器人名称"><el-input v-model="botForm.name" maxlength="40" placeholder="例如：小智" /></el-form-item>
+          <el-form-item label="性格特征"><el-input v-model="botForm.personality" type="textarea" :rows="2" maxlength="500" placeholder="例如：热情、严谨、乐于助人" /></el-form-item>
+          <el-form-item label="说话风格"><el-input v-model="botForm.speaking_style" type="textarea" :rows="2" maxlength="500" placeholder="例如：简洁自然，偶尔幽默，使用中文" /></el-form-item>
+          <el-form-item label="主动参与聊天"><el-switch v-model="botForm.proactive_enabled" /></el-form-item>
+          <template v-if="botForm.proactive_enabled">
+            <el-form-item label="参与概率"><el-input-number v-model="botForm.proactive_probability" :min="0" :max="100" /> <span class="im-form-unit">%</span></el-form-item>
+            <el-form-item label="冷却时间"><el-input-number v-model="botForm.cooldown_minutes" :min="0" :max="1440" /> <span class="im-form-unit">分钟</span></el-form-item>
+          </template>
+        </el-form>
+        <div class="im-bot-tip">群内 @AI 或 @{{ botForm.name || '机器人名称' }} 可直接召唤；开启主动参与后，机器人会根据群消息概率发言，也可以 @ 群成员。</div>
+        <template #footer>
+          <el-button v-if="store.activeConversation?.bot" type="danger" plain @click="removeBot">移除机器人</el-button>
+          <el-button @click="botDialogVisible = false">取消</el-button>
+          <el-button type="primary" :loading="savingBot" @click="saveBot">保存配置</el-button>
+        </template>
       </el-dialog>
 
       <!-- 转发选择 -->
@@ -516,6 +663,17 @@ const appStore = useAppStore()
 const currentUser = computed(() => appStore.user || {})
 const currentUserId = computed(() => currentUser.value.id || store.settings.current_user_id || null)
 const myAvatar = computed(() => store.settings.current_user_avatar || currentUser.value.avatar || '')
+const isSystemAdmin = computed(() => !!store.settings.current_user_is_admin || !!currentUser.value.is_admin || !!currentUser.value.role?.is_admin)
+const activeMuted = computed(() => {
+  const conv = store.activeConversation
+  if (!conv || conv.type !== 'group') return false
+  return !!conv.members?.find(m => Number(m.id) === Number(currentUserId.value))?.is_muted_by_admin
+})
+const composerPlaceholder = computed(() => {
+  const bot = store.activeConversation?.bot
+  const botTip = bot ? `；@AI 或 @${bot.name} 可召唤 ${bot.name}` : ''
+  return `输入消息，Enter 发送，Shift+Enter 换行${botTip}`
+})
 
 const EMOJI_LIST = [
   '😀', '😁', '😂', '🤣', '😊', '😍', '🥰', '😘',
@@ -599,7 +757,7 @@ function avatarSrc(avatar) {
 }
 
 function msgMentionedMe(msg) {
-  if (!msg || msg.is_mine || msg.msg_type !== 'text') return false
+  if (!msg || msg.is_mine || !['text', 'ai'].includes(msg.msg_type)) return false
   const payload = msg.payload || {}
   if (payload.mention_all) return true
   const uid = currentUserId.value
@@ -610,7 +768,7 @@ function msgMentionedMe(msg) {
 // 将文本按 @提及 拆分为片段，用于高亮显示
 function textSegments(msg) {
   const text = msg?.content || ''
-  if (!msg || msg.msg_type !== 'text' || !text) return [{ text, mention: false, me: false }]
+  if (!msg || !['text', 'ai'].includes(msg.msg_type) || !text) return [{ text, mention: false, me: false }]
   const payload = msg.payload || {}
   const names = []
   ;(payload.mentions || []).forEach(m => { if (m?.name) names.push(m.name) })
@@ -729,7 +887,7 @@ async function toggleConvField(field) {
 
 function openConvMenu(e, conv) {
   const x = Math.min(e.clientX, window.innerWidth - 170)
-  const y = Math.min(e.clientY, window.innerHeight - 90)
+  const y = Math.min(e.clientY, window.innerHeight - (conv.type === 'group' ? 300 : 100))
   Object.assign(convMenu, { visible: true, x: Math.max(8, x), y: Math.max(8, y), conv })
 }
 
@@ -1128,6 +1286,24 @@ async function handleRecall(msg) {
   } catch {}
 }
 
+function canPhysicallyDelete(msg) {
+  const conv = store.activeConversation
+  return !!msg && conv?.type === 'group' && (isSystemAdmin.value || conv.my_role === 'owner')
+}
+
+async function handleDeleteMessage(msg, permanent) {
+  const content = permanent
+    ? '彻底删除后，所有群成员都将无法看到该消息，且不可恢复。确定继续吗？'
+    : '删除后仅您自己不再看到该消息，其他成员不受影响。确定继续吗？'
+  try {
+    await ElMessageBox.confirm(content, permanent ? '彻底删除群消息' : '删除消息', { type: 'warning' })
+  } catch { return }
+  try {
+    await store.deleteMessage(msg.id, permanent)
+    ElMessage.success(permanent ? '消息已彻底删除' : '已删除，仅自己不可见')
+  } catch {}
+}
+
 // 多选转发
 const selectMode = ref(false)
 const selectedMessageIds = ref([])
@@ -1252,18 +1428,35 @@ const groupMembers = computed(() => {
   const map = new Map(store.contacts.map(c => [c.id, c]))
   return (conv.members || []).map(m => {
     const info = map.get(m.id)
-    if (info) return { ...info, role: m.role }
-    if (m.id === currentUserId.value) {
-      return {
-        id: m.id,
-        display_name: currentUser.value.display_name || currentUser.value.username || '我',
-        role_name: '当前用户',
-        role: m.role,
-      }
+    const self = Number(m.id) === Number(currentUserId.value)
+    const originalName = info?.display_name || (self ? (currentUser.value.display_name || currentUser.value.username) : m.display_name) || `用户 #${m.id}`
+    return {
+      ...info,
+      ...m,
+      display_name: m.nickname || originalName,
+      original_name: originalName,
+      role_name: info?.role_name || (self ? '当前用户' : ''),
     }
-    return { id: m.id, display_name: `用户 #${m.id}`, role_name: '', role: m.role }
   })
 })
+
+const transferCandidates = computed(() => groupMembers.value.filter(m => m.role !== 'owner'))
+
+function roleLabel(role) {
+  return role === 'owner' ? '群主' : (role === 'admin' ? '管理员' : '成员')
+}
+
+function canManageMember(member) {
+  const myRole = store.activeConversation?.my_role
+  if (member.role === 'owner') return false
+  if (myRole === 'owner') return true
+  return myRole === 'admin' && member.role === 'member'
+}
+
+function muteText(member) {
+  if (member.admin_muted) return '（永久）'
+  return member.mute_until ? `（至 ${formatTime(member.mute_until)}）` : ''
+}
 
 const addableContacts = computed(() => {
   const existing = new Set((store.activeConversation?.members || []).map(m => m.id))
@@ -1297,6 +1490,220 @@ async function removeMember(userId) {
   try {
     await store.removeMember(convId, userId)
     ElMessage.success('已移除')
+  } catch {}
+}
+
+async function toggleAdmin(member) {
+  const convId = store.activeId
+  if (!convId) return
+  const nextRole = member.role === 'admin' ? 'member' : 'admin'
+  try {
+    await store.setMemberRole(convId, member.id, nextRole)
+    ElMessage.success(nextRole === 'admin' ? '已设为群管理员' : '已取消群管理员')
+  } catch {}
+}
+
+const muteDialogVisible = ref(false)
+const muteTarget = ref(null)
+const muteMinutes = ref(60)
+
+function openMuteDialog(member) {
+  muteTarget.value = member
+  muteMinutes.value = member.admin_muted ? -1 : 60
+  muteDialogVisible.value = true
+}
+
+async function confirmMute(unmute) {
+  if (!muteTarget.value || !store.activeId) return
+  const data = unmute
+    ? { unmute: true }
+    : (muteMinutes.value === -1 ? { permanent: true } : { minutes: muteMinutes.value })
+  try {
+    await store.muteMember(store.activeId, muteTarget.value.id, data)
+    muteDialogVisible.value = false
+    ElMessage.success(unmute ? '已解除禁言' : '禁言设置已生效')
+  } catch {}
+}
+
+async function renameGroup() {
+  const conv = store.activeConversation
+  if (!conv) return
+  try {
+    const { value } = await ElMessageBox.prompt('请输入新的群聊名称', '修改群名称', {
+      inputValue: conv.name || '', inputPattern: /\S+/, inputErrorMessage: '群聊名称不能为空',
+    })
+    await store.updateConversation(conv.id, { name: value.trim() })
+    ElMessage.success('群名称已修改')
+  } catch {}
+}
+
+async function setMyNickname() {
+  const conv = store.activeConversation
+  if (!conv) return
+  try {
+    const { value } = await ElMessageBox.prompt('只影响您在本群中的显示名称，留空则使用个人姓名', '我的群昵称', {
+      inputValue: conv.my_nickname || '', inputValidator: (v) => !v || v.length <= 40 || '昵称不能超过 40 字',
+    })
+    await store.updateConversation(conv.id, { nickname: (value || '').trim() })
+    ElMessage.success('群昵称已更新')
+  } catch {}
+}
+
+const announcementDialogVisible = ref(false)
+const announcementForm = reactive({ content: '', is_pinned: false })
+
+function openAnnouncementDialog() {
+  const conv = store.activeConversation
+  announcementForm.content = conv?.announcement || ''
+  announcementForm.is_pinned = !!conv?.announcement_pinned
+  announcementDialogVisible.value = true
+}
+
+async function saveAnnouncement() {
+  if (!store.activeId) return
+  try {
+    await store.updateAnnouncement(store.activeId, announcementForm)
+    announcementDialogVisible.value = false
+    ElMessage.success('群公告已发布')
+  } catch {}
+}
+
+const transferDialogVisible = ref(false)
+const transferTargetId = ref(null)
+const transferLeave = ref(false)
+
+function openTransferDialog(member, leaveAfter) {
+  transferTargetId.value = member?.id || null
+  transferLeave.value = !!leaveAfter
+  transferDialogVisible.value = true
+}
+
+async function confirmTransfer() {
+  const convId = store.activeId
+  if (!convId || !transferTargetId.value) return
+  try {
+    if (transferLeave.value) {
+      await store.leaveGroup(convId, transferTargetId.value)
+      memberDialogVisible.value = false
+      ElMessage.success('群主已转让，您已退出群聊')
+    } else {
+      await store.transferGroup(convId, transferTargetId.value)
+      ElMessage.success('群主已转让')
+    }
+    transferDialogVisible.value = false
+  } catch {}
+}
+
+async function leaveCurrentGroup() {
+  const conv = store.activeConversation
+  if (!conv) return
+  const isOwner = conv.my_role === 'owner'
+  try {
+    await ElMessageBox.confirm(
+      isOwner ? '您是群主，未转让群主直接退出将立即解散该群。也可以先选择“转让并退出”。确定直接退出并解散吗？' : '退出后不会再收到该群消息，确定退出群聊吗？',
+      isOwner ? '退出并解散群聊' : '退出群聊',
+      { type: 'warning' }
+    )
+    await store.leaveGroup(conv.id)
+    memberDialogVisible.value = false
+    ElMessage.success(isOwner ? '群聊已解散' : '已退出群聊')
+  } catch {}
+}
+
+async function disbandCurrentGroup() {
+  const conv = store.activeConversation
+  if (!conv) return
+  try {
+    await ElMessageBox.confirm('解散后全部群成员都会失去该群，聊天记录将一并删除且不可恢复。确定解散吗？', '解散群聊', {
+      type: 'error', confirmButtonText: '确定解散', cancelButtonText: '取消',
+    })
+    await store.disbandGroup(conv.id)
+    memberDialogVisible.value = false
+    ElMessage.success('群聊已解散')
+  } catch {}
+}
+
+const botDialogVisible = ref(false)
+const savingBot = ref(false)
+const botForm = reactive({
+  name: 'AI 助手', personality: '', speaking_style: '', proactive_enabled: false,
+  proactive_probability: 20, cooldown_minutes: 10,
+})
+
+function openBotDialog() {
+  const bot = store.activeConversation?.bot
+  Object.assign(botForm, {
+    name: bot?.name || 'AI 助手', personality: bot?.personality || '', speaking_style: bot?.speaking_style || '',
+    proactive_enabled: !!bot?.proactive_enabled, proactive_probability: bot?.proactive_probability ?? 20,
+    cooldown_minutes: bot?.cooldown_minutes ?? 10,
+  })
+  botDialogVisible.value = true
+}
+
+async function saveBot() {
+  if (!store.activeId || !botForm.name.trim()) return
+  savingBot.value = true
+  try {
+    await store.saveGroupBot(store.activeId, { ...botForm, name: botForm.name.trim() })
+    botDialogVisible.value = false
+    ElMessage.success('群 AI 机器人配置已保存')
+  } catch {} finally {
+    savingBot.value = false
+  }
+}
+
+async function removeBot() {
+  if (!store.activeId) return
+  try {
+    await ElMessageBox.confirm('移除后机器人将不再回复或主动参与本群聊天，确定移除吗？', '移除 AI 机器人', { type: 'warning' })
+    await store.removeGroupBot(store.activeId)
+    botDialogVisible.value = false
+    ElMessage.success('已移除群 AI 机器人')
+  } catch {}
+}
+
+async function ctxRenameGroup() {
+  const conv = convMenu.conv
+  convMenu.visible = false
+  if (!conv) return
+  try {
+    const { value } = await ElMessageBox.prompt('请输入新的群聊名称', '修改群名称', {
+      inputValue: conv.name || '', inputPattern: /\S+/, inputErrorMessage: '群聊名称不能为空',
+    })
+    await store.updateConversation(conv.id, { name: value.trim() })
+  } catch {}
+}
+
+async function ctxSetNickname() {
+  const conv = convMenu.conv
+  convMenu.visible = false
+  if (!conv) return
+  try {
+    const { value } = await ElMessageBox.prompt('只影响您在本群中的显示名称', '我的群昵称', { inputValue: conv.my_nickname || '' })
+    await store.updateConversation(conv.id, { nickname: (value || '').trim() })
+  } catch {}
+}
+
+async function ctxLeaveGroup() {
+  const conv = convMenu.conv
+  convMenu.visible = false
+  if (!conv) return
+  try {
+    await ElMessageBox.confirm(
+      conv.my_role === 'owner' ? '您是群主，直接退出将立即解散群聊。确定继续吗？' : '确定退出该群聊吗？',
+      '退出群聊', { type: 'warning' }
+    )
+    await store.leaveGroup(conv.id)
+  } catch {}
+}
+
+async function ctxDisbandGroup() {
+  const conv = convMenu.conv
+  convMenu.visible = false
+  if (!conv) return
+  try {
+    await ElMessageBox.confirm('解散后聊天记录将一并删除且不可恢复，确定解散吗？', '解散群聊', { type: 'error' })
+    await store.disbandGroup(conv.id)
   } catch {}
 }
 
@@ -1921,6 +2328,35 @@ onUnmounted(() => {
 .im-member-list { max-height: 300px; overflow-y: auto; }
 .im-member-item { display: flex; align-items: center; gap: 10px; padding: 8px 4px; border-bottom: 1px solid #f0f2f5; }
 .im-member-add { display: flex; gap: 8px; margin-top: 12px; }
+
+.im-announcement-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  background: #fff8e8;
+  border-bottom: 1px solid #faecd8;
+  color: #b88230;
+  font-size: 13px;
+  cursor: pointer;
+}
+.im-announcement-banner span { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.im-muted-banner { padding: 8px 16px; background: #fef0f0; color: #f56c6c; font-size: 13px; text-align: center; }
+.im-group-tools { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.im-group-tools .el-button { margin-left: 0; }
+.im-bot-summary { display: flex; align-items: center; gap: 8px; padding: 9px 12px; margin-bottom: 10px; border-radius: 8px; background: #f0f7ff; color: #409eff; }
+.im-bot-personality { flex: 1; color: #909399; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.im-member-item { flex-wrap: wrap; }
+.im-member-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 2px; }
+.im-member-actions .el-button { margin-left: 0; }
+.im-member-nickname { margin-left: 6px; color: #909399; font-size: 12px; font-weight: normal; }
+.im-member-muted { margin-left: 6px; color: #f56c6c; }
+.im-group-footer { width: 100%; display: flex; justify-content: space-between; align-items: center; }
+.im-mute-options { display: flex; flex-wrap: wrap; gap: 16px; }
+.im-announcement-pin { margin-top: 12px; }
+.im-form-unit { margin-left: 8px; color: #909399; }
+.im-bot-tip { padding: 10px 12px; background: #f5f7fa; color: #909399; font-size: 12px; line-height: 1.7; border-radius: 6px; }
+.im-ctx-menu button.danger { color: #f56c6c; }
 .im-bundle-list { max-height: 460px; overflow-y: auto; }
 .im-bundle-msg { padding: 10px 4px; border-bottom: 1px solid #f0f2f5; }
 .im-bundle-msg-head { display: flex; justify-content: space-between; font-size: 12px; color: #909399; margin-bottom: 4px; }
@@ -1955,4 +2391,3 @@ onUnmounted(() => {
   .im-share-card, .im-bundle-card { width: 230px; }
 }
 </style>
-

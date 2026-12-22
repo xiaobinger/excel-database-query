@@ -1,6 +1,7 @@
 """内部 IM 服务：会话、消息、轮询、通讯录、转发、@AI。"""
 from datetime import datetime, timedelta
 import json
+import random
 import threading
 import uuid
 
@@ -10,6 +11,7 @@ from sqlalchemy import or_, func
 from app import db
 from app.models.im import (
     ImConversation, ImConversationMember, ImMessage, ImPresence, ImStarContact,
+    ImMessageHidden, ImGroupBot,
 )
 from app.models.user import User
 from app.utils.helpers import beijing_isoformat
@@ -49,6 +51,55 @@ def _serialize_user_brief(user, online_map=None, star_ids=None):
 
 
 class ImService:
+    @staticmethod
+    def get_member(conv_id, user_id):
+        return ImConversationMember.query.filter_by(
+            conversation_id=conv_id, user_id=user_id
+        ).first()
+
+    @staticmethod
+    def _visible_messages_query(user_id):
+        hidden = db.session.query(ImMessageHidden.message_id).filter(
+            ImMessageHidden.user_id == user_id
+        )
+        return ImMessage.query.filter(~ImMessage.id.in_(hidden))
+
+    @staticmethod
+    def _is_group_manager(member):
+        return bool(member and member.role in ('owner', 'admin'))
+
+    @staticmethod
+    def _assert_group_manager(conv, user):
+        member = ImService.get_member(conv.id, user.id)
+        if not ImService._is_group_manager(member):
+            raise PermissionError('只有群主或群管理员可以执行此操作')
+        return member
+
+    @staticmethod
+    def _assert_manageable_target(actor_member, target_member):
+        if not target_member:
+            raise ValueError('该用户不在群聊中')
+        if target_member.role == 'owner':
+            raise PermissionError('不能对群主执行此操作')
+        if actor_member.role == 'admin' and target_member.role != 'member':
+            raise PermissionError('群管理员只能管理普通成员')
+
+    @staticmethod
+    def assert_can_speak(conv, user_id):
+        if conv.type != 'group':
+            return
+        member = ImService.get_member(conv.id, user_id)
+        if not member:
+            raise PermissionError('您已不在该群聊中')
+        now = datetime.utcnow()
+        if member.admin_muted:
+            raise PermissionError('您已被群主或管理员永久禁言')
+        if member.mute_until and member.mute_until > now:
+            remaining = max(1, int((member.mute_until - now).total_seconds() // 60) + 1)
+            raise PermissionError(f'您已被禁言，剩余约 {remaining} 分钟')
+        if member.mute_until:
+            member.mute_until = None
+
     # ------------------------------------------------------------------
     # 会话
     # ------------------------------------------------------------------
@@ -201,17 +252,18 @@ class ImService:
         if not member_ids:
             return {}
         users = User.query.filter(User.id.in_(member_ids)).all()
+        member_map = {m.user_id: m for m in rows}
         text = content or ''
         lower = text.lower()
         mention_all = ('@all' in lower) or ('@所有人' in text)
         mentioned = []
         for u in users:
             if mention_all:
-                mentioned.append({'id': u.id, 'name': _display_name(u)})
+                mentioned.append({'id': u.id, 'name': member_map[u.id].nickname or _display_name(u)})
                 continue
-            names = [u.display_name, u.username]
+            names = [member_map[u.id].nickname, u.display_name, u.username]
             if any(n and (f'@{str(n).lower()}') in lower for n in names):
-                mentioned.append({'id': u.id, 'name': _display_name(u)})
+                mentioned.append({'id': u.id, 'name': member_map[u.id].nickname or _display_name(u)})
         if not mentioned:
             return {}
         return {'mentions': mentioned, 'mention_all': mention_all}
@@ -230,25 +282,43 @@ class ImService:
             peer_ids = [uid for uid in member_user_ids if uid != viewer.id]
             peer_user = User.query.get(peer_ids[0]) if peer_ids else None
             peer = _serialize_user_brief(peer_user, online_map, star_ids)
-        unread = ImMessage.query.filter(
+        unread = ImService._visible_messages_query(viewer.id).filter(
             ImMessage.conversation_id == conv.id,
             ImMessage.id > (member.last_read_message_id or 0),
             or_(ImMessage.sender_id != viewer.id, ImMessage.sender_id.is_(None)),
             ImMessage.msg_type != 'system',
         ).count()
-        last_message = None
-        if conv.last_message_id:
-            last_message = ImMessage.query.get(conv.last_message_id)
+        last_message = ImService._visible_messages_query(viewer.id).filter(
+            ImMessage.conversation_id == conv.id
+        ).order_by(ImMessage.id.desc()).first()
+        member_users = {
+            u.id: u for u in User.query.filter(User.id.in_(member_user_ids)).all()
+        } if member_user_ids else {}
+        now = datetime.utcnow()
+        bot = ImGroupBot.query.filter_by(conversation_id=conv.id).first() if conv.type == 'group' else None
         return {
             'id': conv.id,
             'type': conv.type,
             'name': conv.name or '',
             'owner_id': conv.owner_id,
+            'announcement': conv.announcement or '',
+            'announcement_pinned': bool(conv.announcement_pinned),
+            'announcement_at': beijing_isoformat(conv.announcement_at),
+            'announcement_by': conv.announcement_by,
             'title': (conv.name if conv.type == 'group' else (peer['display_name'] if peer else '未知用户')),
             'peer': peer,
             'member_count': len(members),
             'members': [
-                {'id': m.user_id, 'role': m.role}
+                {
+                    'id': m.user_id,
+                    'role': m.role,
+                    'nickname': m.nickname or '',
+                    'display_name': m.nickname or _display_name(member_users.get(m.user_id)),
+                    'avatar': (member_users.get(m.user_id).avatar or '') if member_users.get(m.user_id) else '',
+                    'admin_muted': bool(m.admin_muted),
+                    'mute_until': beijing_isoformat(m.mute_until),
+                    'is_muted_by_admin': bool(m.admin_muted or (m.mute_until and m.mute_until > now)),
+                }
                 for m in members
             ] if conv.type == 'group' else [],
             'last_message': ImService._preview_message(last_message),
@@ -257,6 +327,9 @@ class ImService:
             'is_pinned': bool(member.is_pinned),
             'is_muted': bool(member.is_muted),
             'my_role': member.role,
+            'my_nickname': member.nickname or '',
+            'can_manage_group': ImService._is_group_manager(member),
+            'bot': bot.to_dict() if bot else None,
         }
 
     @staticmethod
@@ -307,7 +380,7 @@ class ImService:
             if existing:
                 return existing
         merged_payload = dict(payload or {})
-        if (msg_type or 'text') == 'text' and sender_id:
+        if (msg_type or 'text') in ('text', 'ai') and conv.type == 'group':
             mentions = ImService._resolve_mentions(conv, sender_id, content or '')
             if mentions:
                 merged_payload.update(mentions)
@@ -413,7 +486,7 @@ class ImService:
         messages = []
         has_more = False
         if conv_ids and not init:
-            query = ImMessage.query.filter(
+            query = ImService._visible_messages_query(user_id).filter(
                 ImMessage.conversation_id.in_(conv_ids),
                 ImMessage.id > after_id,
             ).order_by(ImMessage.id.asc())
@@ -491,7 +564,7 @@ class ImService:
         conv_ids = [m.conversation_id for m in member_rows]
         if not conv_ids:
             return []
-        rows = ImMessage.query.filter(
+        rows = ImService._visible_messages_query(user_id).filter(
             ImMessage.conversation_id.in_(conv_ids),
             ImMessage.is_recalled == False,  # noqa: E712
             ImMessage.msg_type != 'system',
@@ -571,7 +644,13 @@ class ImService:
         if not ids:
             raise ValueError('请选择要转发的消息')
         source_rows = ImMessage.query.filter(ImMessage.id.in_(ids)).order_by(ImMessage.id.asc()).all()
-        source_rows = [m for m in source_rows if ImMessage.query.get(m.id)]
+        hidden_ids = {
+            row.message_id for row in ImMessageHidden.query.filter(
+                ImMessageHidden.user_id == user.id,
+                ImMessageHidden.message_id.in_(ids),
+            ).all()
+        }
+        source_rows = [m for m in source_rows if m.id not in hidden_ids]
         if not source_rows:
             raise ValueError('消息不存在')
         # 校验用户对这些消息所在会话的访问权限
@@ -605,6 +684,7 @@ class ImService:
                     if peer and not can_access_user(user, peer, 'share'):
                         continue
                 elif conv.type == 'group':
+                    ImService.assert_can_speak(conv, user.id)
                     # 群内其他成员需均在可分享范围内
                     members = [i for i in ImService.member_ids(conv.id) if i != user.id]
                     if any(not can_access_user(user, User.query.get(mid), 'share')
@@ -618,34 +698,38 @@ class ImService:
             if conv.id in seen:
                 continue
             seen.add(conv.id)
+            speaker_name = sender_name
+            if conv.type == 'group':
+                speaker = ImService.get_member(conv.id, user.id)
+                speaker_name = (speaker.nickname if speaker else '') or sender_name
             if len(source_rows) == 1:
                 src = source_rows[0]
                 if src.msg_type == 'share':
                     payload = src.get_payload()
                     msg = ImService.create_message(
-                        conv, user.id, sender_name, 'share', src.content or '[分享] AI 对话', payload
+                        conv, user.id, speaker_name, 'share', src.content or '[分享] AI 对话', payload
                     )
                 elif src.msg_type == 'forward_bundle':
                     payload = src.get_payload()
                     msg = ImService.create_message(
-                        conv, user.id, sender_name, 'forward_bundle',
+                        conv, user.id, speaker_name, 'forward_bundle',
                         src.content or '[合并转发的聊天记录]', payload
                     )
                 elif src.msg_type == 'file':
                     payload = src.get_payload()
                     msg = ImService.create_message(
-                        conv, user.id, sender_name, 'file',
+                        conv, user.id, speaker_name, 'file',
                         src.content or f"[文件] {payload.get('name') or '文件'}", payload
                     )
                 elif src.msg_type == 'voice':
                     payload = src.get_payload()
                     msg = ImService.create_message(
-                        conv, user.id, sender_name, 'voice',
+                        conv, user.id, speaker_name, 'voice',
                         src.content or '[语音]', payload
                     )
                 else:
                     msg = ImService.create_message(
-                        conv, user.id, sender_name, 'text', src.content or '', None
+                        conv, user.id, speaker_name, 'text', src.content or '', None
                     )
             else:
                 bundle_messages = [ImService._sanitize_forward_payload(m) for m in source_rows]
@@ -655,7 +739,7 @@ class ImService:
                     'messages': bundle_messages,
                 }
                 msg = ImService.create_message(
-                    conv, user.id, sender_name, 'forward_bundle',
+                    conv, user.id, speaker_name, 'forward_bundle',
                     f'[合并转发] {len(bundle_messages)} 条消息', payload
                 )
             results.append((conv.id, msg))
@@ -678,20 +762,80 @@ class ImService:
             member.is_pinned = bool(data.get('is_pinned'))
         if 'is_muted' in data:
             member.is_muted = bool(data.get('is_muted'))
+        if 'nickname' in data:
+            member.nickname = (data.get('nickname') or '').strip()[:120]
         if conv and conv.type == 'group':
             new_name = (data.get('name') or '').strip()
-            if new_name and (conv.owner_id == user.id or user.is_admin()):
+            if 'name' in data and not new_name:
+                raise ValueError('群聊名称不能为空')
+            if new_name:
+                old_name = conv.name or '未命名群聊'
                 conv.name = new_name[:120]
+                if old_name != conv.name:
+                    db.session.flush()
+                    ImService.create_message(
+                        conv, None, '系统', 'system',
+                        f'{member.nickname or _display_name(user)} 将群聊名称从“{old_name}”修改为“{conv.name}”'
+                    )
+                    return conv
         db.session.commit()
         return conv
+
+    @staticmethod
+    def set_group_member_role(conv_id, user, target_id, role):
+        conv = ImService.get_conversation_for_user(conv_id, user.id)
+        if not conv or conv.type != 'group':
+            raise ValueError('群聊不存在或无权访问')
+        if conv.owner_id != user.id:
+            raise PermissionError('只有群主可以设置群管理员')
+        if role not in ('admin', 'member'):
+            raise ValueError('成员角色仅支持 admin/member')
+        target = ImService.get_member(conv_id, int(target_id))
+        if not target or target.role == 'owner':
+            raise ValueError('目标成员不存在或角色不可修改')
+        target.role = role
+        action = '设为群管理员' if role == 'admin' else '取消群管理员'
+        ImService.create_message(
+            conv, None, '系统', 'system',
+            f'{_display_name(user)} 将 {_display_name(User.query.get(int(target_id)))} {action}'
+        )
+        return target
+
+    @staticmethod
+    def mute_group_member(conv_id, user, target_id, data):
+        conv = ImService.get_conversation_for_user(conv_id, user.id)
+        if not conv or conv.type != 'group':
+            raise ValueError('群聊不存在或无权访问')
+        actor = ImService._assert_group_manager(conv, user)
+        target = ImService.get_member(conv_id, int(target_id))
+        ImService._assert_manageable_target(actor, target)
+        if data.get('unmute') is True or data.get('muted') is False:
+            target.admin_muted = False
+            target.mute_until = None
+            action = f'{_display_name(user)} 解除了 {_display_name(User.query.get(int(target_id)))} 的禁言'
+        elif data.get('permanent') is True:
+            target.admin_muted = True
+            target.mute_until = None
+            action = f'{_display_name(user)} 将 {_display_name(User.query.get(int(target_id)))} 永久禁言'
+        else:
+            try:
+                minutes = int(data.get('minutes') or 0)
+            except (TypeError, ValueError):
+                minutes = 0
+            if minutes < 1 or minutes > 43200:
+                raise ValueError('限时禁言时长须为 1~43200 分钟')
+            target.admin_muted = False
+            target.mute_until = datetime.utcnow() + timedelta(minutes=minutes)
+            action = f'{_display_name(user)} 将 {_display_name(User.query.get(int(target_id)))} 禁言 {minutes} 分钟'
+        ImService.create_message(conv, None, '系统', 'system', action)
+        return target
 
     @staticmethod
     def add_group_members(conv_id, user, user_ids):
         conv = ImService.get_conversation_for_user(conv_id, user.id)
         if not conv or conv.type != 'group':
             raise ValueError('群聊不存在或无权访问')
-        if conv.owner_id != user.id and not user.is_admin():
-            raise PermissionError('只有群主可以添加成员')
+        ImService._assert_group_manager(conv, user)
         existing = set(ImService.member_ids(conv_id))
         added = []
         for uid in [int(i) for i in (user_ids or []) if str(i).isdigit()]:
@@ -718,75 +862,266 @@ class ImService:
         conv = ImService.get_conversation_for_user(conv_id, user.id)
         if not conv or conv.type != 'group':
             raise ValueError('群聊不存在或无权访问')
-        if conv.owner_id != user.id and not user.is_admin() and user.id != int(target_id):
-            raise PermissionError('无权移除成员')
-        if int(target_id) == conv.owner_id:
-            raise ValueError('群主不能被移除，请先转让群主')
-        member = ImConversationMember.query.filter_by(
-            conversation_id=conv_id, user_id=int(target_id)
-        ).first()
+        if int(target_id) == user.id:
+            raise ValueError('退出群聊请使用退群操作')
+        actor = ImService._assert_group_manager(conv, user)
+        member = ImService.get_member(conv_id, int(target_id))
+        ImService._assert_manageable_target(actor, member)
         if member:
             db.session.delete(member)
+            ImService.create_message(
+                conv, None, '系统', 'system',
+                f'{_display_name(user)} 将 {_display_name(User.query.get(int(target_id)))} 移出了群聊'
+            )
+        return True
+
+    @staticmethod
+    def transfer_group_owner(conv_id, user, target_id):
+        conv = ImService.get_conversation_for_user(conv_id, user.id)
+        if not conv or conv.type != 'group':
+            raise ValueError('群聊不存在或无权访问')
+        if conv.owner_id != user.id:
+            raise PermissionError('只有群主可以转让群聊')
+        if not str(target_id or '').isdigit():
+            raise ValueError('请选择其他有效群成员')
+        target = ImService.get_member(conv_id, int(target_id))
+        if not target or target.user_id == user.id:
+            raise ValueError('请选择其他有效群成员')
+        old_owner = ImService.get_member(conv_id, user.id)
+        old_owner.role = 'member'
+        target.role = 'owner'
+        conv.owner_id = target.user_id
+        ImService.create_message(
+            conv, None, '系统', 'system',
+            f'{_display_name(user)} 将群主转让给 {_display_name(User.query.get(target.user_id))}'
+        )
+        return conv
+
+    @staticmethod
+    def disband_group(conv_id, user):
+        conv = ImConversation.query.get(conv_id)
+        if not conv or conv.type != 'group':
+            raise ValueError('群聊不存在')
+        if conv.owner_id != user.id:
+            raise PermissionError('只有群主可以解散群聊')
+        message_ids = db.session.query(ImMessage.id).filter(
+            ImMessage.conversation_id == conv_id
+        )
+        ImMessageHidden.query.filter(ImMessageHidden.message_id.in_(message_ids)).delete(
+            synchronize_session=False
+        )
+        ImMessage.query.filter_by(conversation_id=conv_id).delete(synchronize_session=False)
+        ImConversationMember.query.filter_by(conversation_id=conv_id).delete(synchronize_session=False)
+        ImGroupBot.query.filter_by(conversation_id=conv_id).delete(synchronize_session=False)
+        db.session.delete(conv)
+        db.session.commit()
+        return True
+
+    @staticmethod
+    def leave_group(conv_id, user, transfer_to=None):
+        conv = ImService.get_conversation_for_user(conv_id, user.id)
+        if not conv or conv.type != 'group':
+            raise ValueError('群聊不存在或无权访问')
+        if conv.owner_id == user.id:
+            if not transfer_to:
+                # 群主未转让直接退出，按约定立即解散群聊。
+                ImService.disband_group(conv_id, user)
+                return {'left': True, 'disbanded': True}
+            ImService.transfer_group_owner(conv_id, user, int(transfer_to))
+        member = ImService.get_member(conv_id, user.id)
+        if member:
+            db.session.delete(member)
+            ImService.create_message(
+                conv, None, '系统', 'system', f'{_display_name(user)} 退出了群聊'
+            )
+        return {'left': True, 'disbanded': False}
+
+    @staticmethod
+    def update_group_announcement(conv_id, user, data):
+        conv = ImService.get_conversation_for_user(conv_id, user.id)
+        if not conv or conv.type != 'group':
+            raise ValueError('群聊不存在或无权访问')
+        ImService._assert_group_manager(conv, user)
+        content = (data.get('content') or '').strip()
+        if len(content) > 5000:
+            raise ValueError('群公告不能超过 5000 字')
+        conv.announcement = content
+        conv.announcement_pinned = bool(data.get('is_pinned')) and bool(content)
+        conv.announcement_at = datetime.utcnow()
+        conv.announcement_by = user.id
+        action = '更新了群公告' if content else '清空了群公告'
+        if conv.announcement_pinned:
+            action += '并置顶'
+        ImService.create_message(conv, None, '系统', 'system', f'{_display_name(user)} {action}')
+        return conv
+
+    @staticmethod
+    def delete_message_for_user(message_id, user):
+        msg = ImMessage.query.get(message_id)
+        if not msg or not ImService.get_member(msg.conversation_id, user.id):
+            raise PermissionError('消息不存在或无权操作')
+        hidden = ImMessageHidden.query.filter_by(message_id=message_id, user_id=user.id).first()
+        if not hidden:
+            db.session.add(ImMessageHidden(message_id=message_id, user_id=user.id))
             db.session.commit()
-            if int(target_id) != user.id:
-                ImService.create_message(
-                    conv, None, '系统', 'system',
-                    f'{_display_name(user)} 将 {_display_name(User.query.get(int(target_id)))} 移出了群聊'
-                )
+        return True
+
+    @staticmethod
+    def permanently_delete_message(message_id, user):
+        msg = ImMessage.query.get(message_id)
+        if not msg:
+            raise ValueError('消息不存在')
+        conv = ImConversation.query.get(msg.conversation_id)
+        if not conv or conv.type != 'group':
+            raise ValueError('仅支持物理删除群聊消息')
+        if not user.is_admin() and conv.owner_id != user.id:
+            raise PermissionError('只有系统超级管理员或群主可以彻底删除群消息')
+        ImMessageHidden.query.filter_by(message_id=message_id).delete(synchronize_session=False)
+        db.session.delete(msg)
+        db.session.flush()
+        latest = ImMessage.query.filter_by(conversation_id=conv.id).order_by(ImMessage.id.desc()).first()
+        conv.last_message_id = latest.id if latest else 0
+        conv.last_message_at = latest.created_at if latest else datetime.utcnow()
+        db.session.commit()
         return True
 
     # ------------------------------------------------------------------
-    # @AI 机器人
+    # 群 AI 机器人
     # ------------------------------------------------------------------
+    @staticmethod
+    def save_group_bot(conv_id, user, data):
+        if not user.is_admin():
+            raise PermissionError('只有系统超级管理员可以配置群 AI 机器人')
+        conv = ImService.get_conversation_for_user(conv_id, user.id)
+        if not conv or conv.type != 'group':
+            raise PermissionError('只能在您所在的群聊中配置 AI 机器人')
+        name = (data.get('name') or 'AI 助手').strip()[:120]
+        if not name:
+            raise ValueError('机器人名称不能为空')
+        try:
+            probability = int(data.get('proactive_probability', 20))
+            cooldown = int(data.get('cooldown_minutes', 10))
+        except (TypeError, ValueError):
+            raise ValueError('主动发言概率和冷却时间必须为整数')
+        if probability < 0 or probability > 100:
+            raise ValueError('主动发言概率须为 0~100')
+        if cooldown < 0 or cooldown > 1440:
+            raise ValueError('冷却时间须为 0~1440 分钟')
+        bot = ImGroupBot.query.filter_by(conversation_id=conv_id).first()
+        if not bot:
+            bot = ImGroupBot(conversation_id=conv_id, created_by=user.id)
+            db.session.add(bot)
+        bot.name = name
+        bot.avatar = (data.get('avatar') or '').strip()[:255]
+        bot.personality = (data.get('personality') or '').strip()[:500]
+        bot.speaking_style = (data.get('speaking_style') or '').strip()[:500]
+        bot.proactive_enabled = bool(data.get('proactive_enabled'))
+        bot.proactive_probability = probability
+        bot.cooldown_minutes = cooldown
+        db.session.commit()
+        return bot
+
+    @staticmethod
+    def remove_group_bot(conv_id, user):
+        if not user.is_admin():
+            raise PermissionError('只有系统超级管理员可以移除群 AI 机器人')
+        conv = ImService.get_conversation_for_user(conv_id, user.id)
+        if not conv or conv.type != 'group':
+            raise PermissionError('只能管理您所在群聊的 AI 机器人')
+        bot = ImGroupBot.query.filter_by(conversation_id=conv_id).first()
+        if bot:
+            db.session.delete(bot)
+            db.session.commit()
+        return True
+
     @staticmethod
     def maybe_trigger_ai_bot(conv_id, msg):
         content = (msg.content or '').strip()
-        if msg.msg_type != 'text':
+        if msg.msg_type != 'text' or not msg.sender_id:
             return False
-        if '@ai' not in content.lower():
+        conv = ImConversation.query.get(conv_id)
+        if not conv or conv.type != 'group':
+            return False
+        bot = ImGroupBot.query.filter_by(conversation_id=conv_id).first()
+        if not bot:
             return False
         if not get_system_flag('im_ai_bot_enabled', True):
             return False
+        lowered = content.lower()
+        direct = '@ai' in lowered or f'@{(bot.name or "").lower()}' in lowered
+        now = datetime.utcnow()
+        if not direct:
+            if not bot.proactive_enabled or not bot.proactive_probability:
+                return False
+            if bot.last_replied_at and now - bot.last_replied_at < timedelta(minutes=bot.cooldown_minutes or 0):
+                return False
+            if random.random() * 100 >= bot.proactive_probability:
+                return False
+        # 先占用冷却时间，避免连续消息并发触发多次主动回复。
+        bot.last_replied_at = now
+        db.session.commit()
         app = current_app._get_current_object()
         trigger_msg_id = msg.id
         trigger_sender_name = msg.sender_name or ''
+        bot_id = bot.id
 
         def _worker():
             try:
                 with app.app_context():
                     from app.services.ai_service import AiService
+                    bot_config = ImGroupBot.query.get(bot_id)
                     conv = ImConversation.query.get(conv_id)
-                    if not conv:
+                    if not conv or not bot_config:
                         return
                     rows = ImMessage.query.filter(
                         ImMessage.conversation_id == conv_id,
                         ImMessage.is_recalled == False,  # noqa: E712
-                        ImMessage.msg_type.in_(['text', 'ai']),
-                    ).order_by(ImMessage.id.desc()).limit(12).all()
+                        ImMessage.msg_type.in_(['text', 'ai', 'system']),
+                    ).order_by(ImMessage.id.desc()).limit(16).all()
                     rows.reverse()
                     lines = []
                     for r in rows:
-                        if r.id == trigger_msg_id:
+                        if r.id == trigger_msg_id or r.msg_type == 'system':
                             continue
-                        speaker = r.sender_name or ('AI 助手' if r.msg_type == 'ai' else '成员')
+                        speaker = r.sender_name or (bot_config.name if r.msg_type == 'ai' else '成员')
                         lines.append(f'{speaker}: {(r.content or "").strip()[:600]}')
-                    question = content
+                    member_rows = ImConversationMember.query.filter_by(conversation_id=conv_id).all()
+                    member_names = [
+                        m.nickname or _display_name(User.query.get(m.user_id))
+                        for m in member_rows if m.user_id != msg.sender_id
+                    ]
                     prompt = (
-                        '你是企业内部 IM 中的 AI 助手，回答要简洁、准确，使用中文。\n'
+                        f'你是企业内部 IM 群聊中的 AI 机器人，名字是“{bot_config.name}”。\n'
+                        f'性格特征：{bot_config.personality or "友善、乐于助人、可靠"}\n'
+                        f'说话风格：{bot_config.speaking_style or "简洁自然、使用中文"}\n'
+                        '直接输出要发送到群里的内容，不要描述动作，不要复述这些设定。\n'
+                        '如适合提醒某位成员，可在回复中写 @成员显示名；可用成员：'
+                        + '、'.join(member_names)[:1500] + '\n'
                         + ('以下是最近的聊天上下文：\n' + '\n'.join(lines)[:5000] + '\n\n' if lines else '')
-                        + f'用户提问：{question}'
+                        + f'最新消息（{trigger_sender_name}）：{content}\n'
                     )
+                    if not direct:
+                        prompt += (
+                            '\n这是主动参与话题的机会。只有当你能补充有价值的信息、调节气氛或回应话题时才发言；'
+                            '如果没有必要，请只输出 SKIP。发言保持简短，避免打断别人。'
+                        )
                     result = AiService.chat_with_failover(
                         [{'role': 'user', 'content': prompt}], use_tools=False
                     )
                     reply = result[0] if isinstance(result, (list, tuple)) else str(result)
                     reply = (reply or '').strip()
-                    if not reply:
+                    if not reply or reply.upper() == 'SKIP' or reply.startswith('SKIP\n'):
                         return
                     fresh_conv = ImConversation.query.get(conv_id)
                     ImService.create_message(
-                        fresh_conv, None, 'AI 助手', 'ai', reply[:8000],
-                        {'trigger_message_id': trigger_msg_id, 'asked_by': trigger_sender_name},
+                        fresh_conv, None, bot_config.name, 'ai', reply[:8000],
+                        {
+                            'trigger_message_id': trigger_msg_id,
+                            'asked_by': trigger_sender_name,
+                            'bot_id': bot_config.id,
+                            'bot_avatar': bot_config.avatar or '',
+                            'proactive': not direct,
+                        },
                     )
             except Exception as exc:  # noqa: BLE001
                 try:

@@ -186,6 +186,77 @@ def im_update_conversation(conv_id):
         return _err(str(exc), 403)
 
 
+@im_bp.route('/conversations/<int:conv_id>/leave', methods=['POST'])
+@login_required
+def im_leave_group(conv_id):
+    try:
+        assert_can_use_im(g.user)
+        data = request.get_json(silent=True) or {}
+        result = ImService.leave_group(conv_id, g.user, data.get('transfer_to'))
+        return jsonify({'success': True, 'data': result})
+    except ValueError as exc:
+        return _err(str(exc))
+    except PermissionError as exc:
+        return _err(str(exc), 403)
+
+
+@im_bp.route('/conversations/<int:conv_id>', methods=['DELETE'])
+@login_required
+def im_disband_group(conv_id):
+    try:
+        assert_can_use_im(g.user)
+        ImService.disband_group(conv_id, g.user)
+        return jsonify({'success': True})
+    except ValueError as exc:
+        return _err(str(exc))
+    except PermissionError as exc:
+        return _err(str(exc), 403)
+
+
+@im_bp.route('/conversations/<int:conv_id>/owner', methods=['PUT'])
+@login_required
+def im_transfer_group_owner(conv_id):
+    try:
+        assert_can_use_im(g.user)
+        data = request.get_json(silent=True) or {}
+        conv = ImService.transfer_group_owner(conv_id, g.user, data.get('target_id'))
+        return jsonify({'success': True, 'data': ImService.serialize_conversation(conv, g.user)})
+    except ValueError as exc:
+        return _err(str(exc))
+    except PermissionError as exc:
+        return _err(str(exc), 403)
+
+
+@im_bp.route('/conversations/<int:conv_id>/announcement', methods=['PUT'])
+@login_required
+def im_update_announcement(conv_id):
+    try:
+        assert_can_use_im(g.user)
+        data = request.get_json(silent=True) or {}
+        conv = ImService.update_group_announcement(conv_id, g.user, data)
+        return jsonify({'success': True, 'data': ImService.serialize_conversation(conv, g.user)})
+    except ValueError as exc:
+        return _err(str(exc))
+    except PermissionError as exc:
+        return _err(str(exc), 403)
+
+
+@im_bp.route('/conversations/<int:conv_id>/bot', methods=['PUT', 'DELETE'])
+@login_required
+def im_group_bot(conv_id):
+    try:
+        assert_can_use_im(g.user)
+        if request.method == 'DELETE':
+            ImService.remove_group_bot(conv_id, g.user)
+            return jsonify({'success': True})
+        bot = ImService.save_group_bot(conv_id, g.user, request.get_json(silent=True) or {})
+        return jsonify({'success': True, 'data': bot.to_dict()})
+    except ValueError as exc:
+        return _err(str(exc))
+    except PermissionError as exc:
+        return _err(str(exc), 403)
+
+
 @im_bp.route('/conversations/<int:conv_id>/members', methods=['POST'])
 @login_required
 def im_add_group_members(conv_id):
@@ -197,6 +268,35 @@ def im_add_group_members(conv_id):
             'success': True,
             'data': [_serialize_user_brief(u) for u in added],
         })
+    except ValueError as exc:
+        return _err(str(exc))
+    except PermissionError as exc:
+        return _err(str(exc), 403)
+
+
+@im_bp.route('/conversations/<int:conv_id>/members/<int:target_id>/role', methods=['PUT'])
+@login_required
+def im_set_group_member_role(conv_id, target_id):
+    try:
+        assert_can_use_im(g.user)
+        data = request.get_json(silent=True) or {}
+        ImService.set_group_member_role(conv_id, g.user, target_id, data.get('role'))
+        conv = ImConversation.query.get(conv_id)
+        return jsonify({'success': True, 'data': ImService.serialize_conversation(conv, g.user)})
+    except ValueError as exc:
+        return _err(str(exc))
+    except PermissionError as exc:
+        return _err(str(exc), 403)
+
+
+@im_bp.route('/conversations/<int:conv_id>/members/<int:target_id>/mute', methods=['POST'])
+@login_required
+def im_mute_group_member(conv_id, target_id):
+    try:
+        assert_can_use_im(g.user)
+        ImService.mute_group_member(conv_id, g.user, target_id, request.get_json(silent=True) or {})
+        conv = ImConversation.query.get(conv_id)
+        return jsonify({'success': True, 'data': ImService.serialize_conversation(conv, g.user)})
     except ValueError as exc:
         return _err(str(exc))
     except PermissionError as exc:
@@ -227,7 +327,7 @@ def im_messages(conv_id):
     if not conv:
         return _err('会话不存在或无权访问', 404)
     limit = min(max(int(request.args.get('limit', 30) or 30), 1), 100)
-    query = ImMessage.query.filter(ImMessage.conversation_id == conv_id)
+    query = ImService._visible_messages_query(g.user.id).filter(ImMessage.conversation_id == conv_id)
     before_id = request.args.get('before_id')
     if before_id and str(before_id).isdigit():
         query = query.filter(ImMessage.id < int(before_id))
@@ -255,6 +355,10 @@ def im_send_message(conv_id):
     conv = ImService.get_conversation_for_user(conv_id, g.user.id)
     if not conv:
         return _err('会话不存在或无权访问', 404)
+    try:
+        ImService.assert_can_speak(conv, g.user.id)
+    except PermissionError as exc:
+        return _err(str(exc), 403)
     data = request.get_json(silent=True) or {}
     msg_type = data.get('msg_type') or 'text'
     if msg_type not in ('text', 'share', 'forward_bundle', 'file', 'voice'):
@@ -316,7 +420,8 @@ def im_send_message(conv_id):
         if not content:
             content = f'[合并转发] {len(messages)} 条消息'
     sender = g.user
-    sender_name = sender.display_name or sender.username
+    sender_member = ImService.get_member(conv.id, sender.id)
+    sender_name = (sender_member.nickname if sender_member and conv.type == 'group' else '') or sender.display_name or sender.username
     msg = ImService.create_message(
         conv, sender.id, sender_name, msg_type, content, payload,
         client_uuid=data.get('client_uuid'),
@@ -352,6 +457,22 @@ def im_recall_message(message_id):
         assert_can_use_im(g.user)
         msg = ImService.recall_message(message_id, g.user)
         return jsonify({'success': True, 'data': ImService.serialize_messages([msg], g.user.id)[0]})
+    except ValueError as exc:
+        return _err(str(exc))
+    except PermissionError as exc:
+        return _err(str(exc), 403)
+
+
+@im_bp.route('/messages/<int:message_id>', methods=['DELETE'])
+@login_required
+def im_delete_message(message_id):
+    try:
+        assert_can_use_im(g.user)
+        if request.args.get('permanent') == '1':
+            ImService.permanently_delete_message(message_id, g.user)
+        else:
+            ImService.delete_message_for_user(message_id, g.user)
+        return jsonify({'success': True})
     except ValueError as exc:
         return _err(str(exc))
     except PermissionError as exc:

@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import api from '../api'
 import router from '../router'
+import { emitPetEvent } from '../utils/petBus'
 
 let pollTimer = null
 let reconnectTimer = null
@@ -17,6 +18,7 @@ export const useImStore = defineStore('im', () => {
     current_user_id: null,
     current_user_name: '',
     current_user_avatar: '',
+    current_user_is_admin: false,
   })
   const initialized = ref(false)
   const conversations = ref([])
@@ -51,6 +53,9 @@ export const useImStore = defineStore('im', () => {
 
   function setConversations(list) {
     conversations.value = Array.isArray(list) ? list : []
+    if (activeId.value && !conversations.value.some(c => c.id === activeId.value)) {
+      activeId.value = null
+    }
     unreadTotal.value = conversations.value.reduce((sum, c) => sum + (c.unread_count || 0), 0)
     updateTitle()
   }
@@ -259,6 +264,66 @@ export const useImStore = defineStore('im', () => {
     await refreshConversations()
   }
 
+  async function refreshGroup(convId, response) {
+    const conv = response?.data
+    if (conv) upsertConversation(conv)
+    await refreshConversations()
+    if (activeId.value === convId) await loadMessages(convId)
+    return conv
+  }
+
+  async function setMemberRole(convId, userId, role) {
+    return refreshGroup(convId, await api.im.setMemberRole(convId, userId, role))
+  }
+
+  async function muteMember(convId, userId, data) {
+    return refreshGroup(convId, await api.im.muteMember(convId, userId, data))
+  }
+
+  async function updateAnnouncement(convId, data) {
+    return refreshGroup(convId, await api.im.updateAnnouncement(convId, data))
+  }
+
+  async function transferGroup(convId, targetId) {
+    return refreshGroup(convId, await api.im.transferGroup(convId, targetId))
+  }
+
+  async function leaveGroup(convId, transferTo = null) {
+    const res = await api.im.leaveGroup(convId, transferTo)
+    conversations.value = conversations.value.filter(c => c.id !== convId)
+    if (activeId.value === convId) activeId.value = null
+    return res.data
+  }
+
+  async function disbandGroup(convId) {
+    await api.im.disbandGroup(convId)
+    conversations.value = conversations.value.filter(c => c.id !== convId)
+    if (activeId.value === convId) activeId.value = null
+  }
+
+  async function saveGroupBot(convId, data) {
+    const res = await api.im.saveGroupBot(convId, data)
+    const conv = conversations.value.find(c => c.id === convId)
+    if (conv) conv.bot = res.data
+    return res.data
+  }
+
+  async function removeGroupBot(convId) {
+    await api.im.removeGroupBot(convId)
+    const conv = conversations.value.find(c => c.id === convId)
+    if (conv) conv.bot = null
+  }
+
+  async function deleteMessage(messageId, permanent = false) {
+    await api.im.deleteMessage(messageId, permanent)
+    notifications.value = notifications.value.filter(n => n.messageId !== messageId)
+    Object.keys(messagesMap.value).forEach(convId => {
+      const list = messagesMap.value[convId] || []
+      messagesMap.value = { ...messagesMap.value, [convId]: list.filter(m => m.id !== messageId) }
+    })
+    await refreshConversations()
+  }
+
   async function searchMessages(q) {
     const res = await api.im.search(q)
     return res.data || []
@@ -313,6 +378,9 @@ export const useImStore = defineStore('im', () => {
       createdAt: msg.created_at || new Date().toISOString(),
     }
     notifications.value = [item, ...notifications.value].slice(0, 50)
+    if (kind === 'private' || kind === 'mention') {
+      emitPetEvent('im_notify', item)
+    }
   }
 
   function dismissNotification(id) {
@@ -529,7 +597,9 @@ export const useImStore = defineStore('im', () => {
     fetchSettings, refreshConversations, loadContacts, toggleStar,
     openPrivate, createGroup, upsertConversation, updateConversation,
     openConversation, loadMessages, loadOlderMessages, markRead,
-    sendMessage, recallMessage, forwardMessages, addMembers, removeMember,
+    sendMessage, recallMessage, deleteMessage, forwardMessages, addMembers, removeMember,
+    setMemberRole, muteMember, updateAnnouncement, transferGroup, leaveGroup,
+    disbandGroup, saveGroupBot, removeGroupBot,
     searchMessages, pollOnce, start, stop, restart,
   }
 })
