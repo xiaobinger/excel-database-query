@@ -13,7 +13,7 @@ from app.models.im import (
 )
 from app.models.user import User
 from app.utils.helpers import beijing_isoformat
-from app.services.chat_share_service import user_has_menu_permission, get_system_flag
+from app.services.chat_share_service import get_system_flag
 from app.services.org_scope_service import can_access_user, scope_query_filter
 
 ONLINE_THRESHOLD_SECONDS = 40
@@ -83,7 +83,7 @@ class ImService:
         valid_targets = []
         for uid in member_ids:
             user = User.query.filter_by(id=uid, is_active=True).first()
-            if not user or not user_has_menu_permission(user, 'im'):
+            if not user:
                 continue
             if not can_access_user(owner, user, 'contact'):
                 raise PermissionError(f'{_display_name(user)} 不在您的通讯录可见范围内，无法拉入群聊')
@@ -441,17 +441,14 @@ class ImService:
     # ------------------------------------------------------------------
     @staticmethod
     def contacts(user, q=''):
-        query = User.query.filter(User.is_active == True)  # noqa: E712
+        # 通讯录展示范围内全部在职用户，不要求目标用户具备 IM 菜单权限
+        query = User.query.filter(User.is_active == True, User.id != user.id)  # noqa: E712
         # 按角色配置的通讯录可见范围过滤（公司/部门/全部）
         query = scope_query_filter(query, user, 'contact')
         if q:
             like = f'%{q.strip()}%'
             query = query.filter(or_(User.display_name.ilike(like), User.username.ilike(like)))
-        users = query.order_by(User.id.asc()).limit(300).all()
-        users = [
-            u for u in users
-            if u.id != user.id and (u.is_admin() or user_has_menu_permission(u, 'im'))
-        ]
+        users = query.order_by(User.id.asc()).all()
         online_map = ImService._presence_online_map([u.id for u in users])
         star_ids = {s.contact_id for s in ImStarContact.query.filter_by(user_id=user.id).all()}
         result = [_serialize_user_brief(u, online_map, star_ids) for u in users]
@@ -701,7 +698,7 @@ class ImService:
             if uid in existing:
                 continue
             target = User.query.filter_by(id=uid, is_active=True).first()
-            if not target or not (target.is_admin() or user_has_menu_permission(target, 'im')):
+            if not target:
                 continue
             if not can_access_user(user, target, 'contact'):
                 raise PermissionError(f'{_display_name(target)} 不在您的通讯录可见范围内，无法拉入群聊')
