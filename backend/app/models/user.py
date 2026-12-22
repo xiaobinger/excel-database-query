@@ -16,6 +16,8 @@ class User(db.Model):
     phone = db.Column(db.String(20), comment='手机号')
     avatar = db.Column(db.String(500), comment='头像文件路径')
     role_id = db.Column(db.Integer, db.ForeignKey('roles.id'))
+    company_id = db.Column(db.Integer, db.ForeignKey('companies.id'), comment='所属公司ID')
+    department_id = db.Column(db.Integer, db.ForeignKey('departments.id'), comment='所属部门ID')
     is_active = db.Column(db.Boolean, default=True)
     lock_until = db.Column(db.DateTime, nullable=True, comment='账号锁定截止时间')
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
@@ -29,6 +31,8 @@ class User(db.Model):
     widget_config = db.Column(db.Text, comment='个性化插件配置(JSON)')
 
     role = db.relationship('Role', backref='users', lazy='joined')
+    company = db.relationship('Company', backref='users', lazy='joined')
+    department = db.relationship('Department', backref='users', lazy='joined')
 
     def set_password(self, password):
         self.password_hash = generate_password_hash(password)
@@ -172,6 +176,10 @@ class User(db.Model):
             'phone': self.phone or '',
             'avatar': self.avatar or '',
             'role_id': self.role_id,
+            'company_id': self.company_id,
+            'company_name': self.company.name if self.company else '',
+            'department_id': self.department_id,
+            'department_name': self.department.name if self.department else '',
             'is_active': self.is_active,
             'script_ids': self.get_script_ids(),
             'auto_task_ids': self.get_auto_task_ids(),

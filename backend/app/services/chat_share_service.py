@@ -15,6 +15,9 @@ from app.models.chat_share import (
 from app.models.system_config import SystemConfig
 from app.models.user import User
 from app.utils.helpers import beijing_isoformat
+from app.services.org_scope_service import (
+    get_user_scope, can_access_user, can_view_plaza_share,
+)
 
 MAX_BLOCKS = 500
 MAX_CHARS = 200000
@@ -104,6 +107,9 @@ def get_im_settings(user):
         'can_image_export': can_image,
         'can_use_im': can_use_im,
         'max_recipients': get_system_int('im_max_recipients', MAX_RECIPIENTS),
+        'contact_scope': get_user_scope(user, 'contact'),
+        'share_scope': get_user_scope(user, 'share'),
+        'plaza_scope': get_user_scope(user, 'plaza'),
     }
 
 
@@ -468,50 +474,82 @@ def deliver_share(share, recipient_ids=None, conversation_ids=None, note=''):
     results = []
 
     seen_convs = set()
+
+    # 先做范围校验（普通用户仅能分享给角色配置范围内的接收人/群聊）
+    valid_recipients = []
     if recipient_ids:
         recipients = User.query.filter(
             User.id.in_(recipient_ids), User.is_active == True  # noqa: E712
         ).all()
+        out_of_scope = []
         for recipient in recipients:
             if recipient.id == share.sharer_id:
                 continue
             if not user_has_menu_permission(recipient, 'im'):
                 continue
-            conv = ImService.get_or_create_private(share.sharer_id, recipient.id)
-            if conv.id in seen_convs:
+            if sharer and not can_access_user(sharer, recipient, 'share'):
+                out_of_scope.append(recipient)
                 continue
-            seen_convs.add(conv.id)
-            msg = ImService.create_message(
-                conv, share.sharer_id, sharer_name, 'share', card_content, dict(payload_base)
-            )
-            delivery = ChatShareDelivery(
-                share_id=share.id, message_id=msg.id,
-                recipient_id=recipient.id, target_conversation_id=conv.id,
-            )
-            db.session.add(delivery)
-            results.append((conv.id, msg))
+            valid_recipients.append(recipient)
+        if out_of_scope:
+            names = '、'.join((r.display_name or r.username) for r in out_of_scope)
+            raise PermissionError(f'以下接收人不在您的可分享范围内：{names}')
 
+    valid_convs = []
     if conversation_ids:
         for cid in conversation_ids:
             try:
                 cid = int(cid)
             except (TypeError, ValueError):
                 continue
-            if cid in seen_convs:
-                continue
             conv = ImService.get_conversation_for_user(cid, share.sharer_id)
             if not conv:
                 continue
-            seen_convs.add(cid)
-            msg = ImService.create_message(
-                conv, share.sharer_id, sharer_name, 'share', card_content, dict(payload_base)
-            )
-            delivery = ChatShareDelivery(
-                share_id=share.id, message_id=msg.id,
-                recipient_id=None, target_conversation_id=cid,
-            )
-            db.session.add(delivery)
-            results.append((cid, msg))
+            if sharer:
+                if conv.type == 'private':
+                    member_ids = ImService.member_ids(cid)
+                    peer_id = next((i for i in member_ids if i != share.sharer_id), None)
+                    peer = User.query.get(peer_id) if peer_id else None
+                    if peer and not can_access_user(sharer, peer, 'share'):
+                        raise PermissionError('目标私聊对象不在您的可分享范围内，无法投递')
+                elif conv.type == 'group':
+                    others = [User.query.get(m) for m in ImService.member_ids(cid)
+                              if m != share.sharer_id]
+                    blocked = [u for u in others
+                               if u and not can_access_user(sharer, u, 'share')]
+                    if blocked:
+                        names = '、'.join((u.display_name or u.username) for u in blocked)
+                        raise PermissionError(f'目标群聊包含可分享范围外的成员（{names}），无法投递')
+            valid_convs.append(conv)
+
+    for recipient in valid_recipients:
+        conv = ImService.get_or_create_private(share.sharer_id, recipient.id)
+        if conv.id in seen_convs:
+            continue
+        seen_convs.add(conv.id)
+        msg = ImService.create_message(
+            conv, share.sharer_id, sharer_name, 'share', card_content, dict(payload_base)
+        )
+        delivery = ChatShareDelivery(
+            share_id=share.id, message_id=msg.id,
+            recipient_id=recipient.id, target_conversation_id=conv.id,
+        )
+        db.session.add(delivery)
+        results.append((conv.id, msg))
+
+    for conv in valid_convs:
+        if conv.id in seen_convs:
+            continue
+        seen_convs.add(conv.id)
+        msg = ImService.create_message(
+            conv, share.sharer_id, sharer_name, 'share', card_content, dict(payload_base)
+        )
+        delivery = ChatShareDelivery(
+            share_id=share.id, message_id=msg.id,
+            recipient_id=None, target_conversation_id=conv.id,
+        )
+        db.session.add(delivery)
+        results.append((conv.id, msg))
 
     if not results and not conversation_ids and not recipient_ids:
         pass
@@ -545,9 +583,9 @@ def can_view_share(share, user):
             ).first()
             if member:
                 return True
-    # 广场已通过的分享对所有具备会话查看权的登录用户开放
+    # 广场已通过的分享：按查看者角色的会话广场可见范围（公司/部门/全部）控制
     if share.is_plaza and share.plaza_status == 'approved':
-        return True
+        return can_view_plaza_share(share, user)
     return False
 
 

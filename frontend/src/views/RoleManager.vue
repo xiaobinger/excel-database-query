@@ -100,6 +100,18 @@
             <span v-else style="color: #c0c4cc">-</span>
           </template>
         </el-table-column>
+        <el-table-column label="范围权限" min-width="210">
+          <template #default="{ row }">
+            <template v-if="!row.is_admin">
+              <div class="scope-tags">
+                <span class="scope-tag">通讯录：{{ scopeLabel(row.contact_scope) }}</span>
+                <span class="scope-tag">可分享：{{ scopeLabel(row.share_scope) }}</span>
+                <span class="scope-tag">广场：{{ scopeLabel(row.plaza_scope) }}</span>
+              </div>
+            </template>
+            <el-tag v-else type="danger" size="small" effect="plain">不受限制</el-tag>
+          </template>
+        </el-table-column>
         <el-table-column label="操作" width="180" align="center" fixed="right">
           <template #default="{ row }">
             <el-button size="small" type="primary" text @click="openDialog(row)">
@@ -239,6 +251,31 @@
             </div>
           </el-form-item>
         </template>
+        <el-divider content-position="left">组织范围权限</el-divider>
+        <el-form-item label="通讯录范围">
+          <el-radio-group v-model="form.contact_scope">
+            <el-radio-button label="department">仅本部门</el-radio-button>
+            <el-radio-button label="company">仅本公司</el-radio-button>
+            <el-radio-button label="all">全部用户</el-radio-button>
+          </el-radio-group>
+          <div class="scope-hint">企业通讯录中可见、可私聊/建群/加成员的联系人范围</div>
+        </el-form-item>
+        <el-form-item label="可分享范围">
+          <el-radio-group v-model="form.share_scope">
+            <el-radio-button label="department">仅本部门</el-radio-button>
+            <el-radio-button label="company">仅本公司</el-radio-button>
+            <el-radio-button label="all">全部用户</el-radio-button>
+          </el-radio-group>
+          <div class="scope-hint">分享会话时可选择/投递的接收人与群聊范围</div>
+        </el-form-item>
+        <el-form-item label="广场可见范围">
+          <el-radio-group v-model="form.plaza_scope">
+            <el-radio-button label="department">仅本部门</el-radio-button>
+            <el-radio-button label="company">仅本公司</el-radio-button>
+            <el-radio-button label="all">全部用户</el-radio-button>
+          </el-radio-group>
+          <div class="scope-hint">会话广场中可浏览、可查看的分享范围（管理员与分享者本人不受限）</div>
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
@@ -506,8 +543,18 @@ const defaultForm = {
   can_switch_model: false,
   model_permissions: [],
   widget_permissions: [],
-  widget_all: false
+  widget_all: false,
+  contact_scope: 'all',
+  share_scope: 'all',
+  plaza_scope: 'all'
 }
+
+const SCOPE_LABELS = {
+  department: '仅本部门',
+  company: '仅本公司',
+  all: '全部用户'
+}
+const scopeLabel = (val) => SCOPE_LABELS[val] || '全部用户'
 
 const form = reactive({ ...defaultForm })
 
@@ -601,7 +648,10 @@ function openDialog(row) {
       can_switch_model: row.can_switch_model || false,
       model_permissions: (row.model_permissions || []).map(p => String(p)),
       widget_permissions: widgetAll ? [] : widgetPerms,
-      widget_all: widgetAll
+      widget_all: widgetAll,
+      contact_scope: row.contact_scope || 'all',
+      share_scope: row.share_scope || 'all',
+      plaza_scope: row.plaza_scope || 'all'
     })
   } else {
     isEdit.value = false
@@ -626,7 +676,10 @@ async function handleSubmit() {
       can_switch_agent: form.is_admin ? null : form.can_switch_agent,
       can_switch_model: form.is_admin ? null : form.can_switch_model,
       model_permissions: form.is_admin ? null : form.model_permissions.map(p => parseInt(p)),
-      widget_permissions: form.is_admin ? null : (form.widget_all ? ['all'] : form.widget_permissions)
+      widget_permissions: form.is_admin ? null : (form.widget_all ? ['all'] : form.widget_permissions),
+      contact_scope: form.is_admin ? 'all' : form.contact_scope,
+      share_scope: form.is_admin ? 'all' : form.share_scope,
+      plaza_scope: form.is_admin ? 'all' : form.plaza_scope
     }
     if (isEdit.value) {
       await api.roles.update(editId.value, payload)
@@ -770,5 +823,27 @@ onMounted(() => {
   padding: 12px 16px;
   width: 100%;
   box-sizing: border-box;
+}
+
+.scope-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.scope-tag {
+  font-size: 12px;
+  color: #606266;
+  background: #f4f4f5;
+  border-radius: 3px;
+  padding: 1px 6px;
+}
+
+.scope-hint {
+  width: 100%;
+  color: #909399;
+  font-size: 12px;
+  line-height: 1.5;
+  margin-top: 4px;
 }
 </style>

@@ -29,23 +29,14 @@
                 <span>同事</span>
                 <el-input v-model="contactKeyword" size="small" placeholder="搜索姓名/账号" clearable style="width: 150px" />
               </div>
-              <div class="sd-list">
-                <div v-if="!filteredContacts.length" class="sd-empty">暂无可选同事</div>
-                <div
-                  v-for="c in filteredContacts"
-                  :key="c.id"
-                  class="sd-list-item"
-                  :class="{ active: selectedRecipientIds.includes(c.id) }"
-                  @click="toggleRecipient(c.id)"
-                >
-                  <el-checkbox :model-value="selectedRecipientIds.includes(c.id)" @click.stop @change="toggleRecipient(c.id)" />
-                  <span class="sd-online-dot" :class="{ online: c.online }"></span>
-                  <span class="sd-item-name">{{ c.display_name }}</span>
-                  <span class="sd-item-sub">{{ c.role_name }}</span>
-                  <button class="sd-star" :class="{ starred: c.starred }" title="星标/常用人员" @click.stop="toggleStar(c)">
-                    {{ c.starred ? '★' : '☆' }}
-                  </button>
-                </div>
+              <div class="sd-list sd-tree-wrap">
+                <ContactTree
+                  :contacts="filteredContacts"
+                  selectable
+                  :model-value="selectedRecipientIds"
+                  @update:model-value="selectedRecipientIds = $event"
+                  @star="toggleStar"
+                />
               </div>
             </div>
 
@@ -236,6 +227,7 @@ import { ChatDotRound, CircleCheckFilled, Picture } from '@element-plus/icons-vu
 import api from '../../api'
 import ShareTranscript from './ShareTranscript.vue'
 import ShareImageViewer from './ShareImageViewer.vue'
+import ContactTree from './ContactTree.vue'
 import { renderShareToImages } from '../../composables/useShareImage'
 
 const props = defineProps({
@@ -637,6 +629,10 @@ watch(options, () => schedulePreview(), { deep: true })
   max-height: 200px;
   overflow-y: auto;
   padding: 4px;
+}
+.sd-tree-wrap {
+  max-height: 240px;
+  padding: 6px;
 }
 .sd-list-item {
   display: flex;

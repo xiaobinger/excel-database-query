@@ -2,10 +2,34 @@ from flask import Blueprint, request, jsonify, g
 from app import db
 from app.models.user import User
 from app.models.role import Role
+from app.models.organization import Company, Department
 from app.utils.auth import admin_required
 from app.utils.operation_logger import log_operation
 
 user_bp = Blueprint('users', __name__, url_prefix='/api/users')
+
+
+def _resolve_org_assignment(data, user=None):
+    """解析并校验用户的公司/部门归属，返回 (company_id, department_id, error)。"""
+    company_id = data.get('company_id', user.company_id if user else None)
+    department_id = data.get('department_id', user.department_id if user else None)
+    company_id = company_id or None
+    department_id = department_id or None
+
+    if department_id is not None:
+        dept = Department.query.get(department_id)
+        if not dept:
+            return None, None, '所选部门不存在'
+        if company_id is None:
+            company_id = dept.company_id
+        elif dept.company_id != company_id:
+            return None, None, '所选部门不属于所选公司'
+
+    if company_id is not None:
+        if not Company.query.get(company_id):
+            return None, None, '所选公司不存在'
+
+    return company_id, department_id, None
 
 
 @user_bp.route('', methods=['GET'])
@@ -14,6 +38,8 @@ def get_users():
     page = request.args.get('page', 1, type=int)
     per_page = request.args.get('per_page', 20, type=int)
     keyword = request.args.get('keyword', '')
+    company_id = request.args.get('company_id', type=int)
+    department_id = request.args.get('department_id', type=int)
 
     query = User.query
     if keyword:
@@ -23,6 +49,10 @@ def get_users():
                 User.display_name.contains(keyword),
             )
         )
+    if company_id:
+        query = query.filter(User.company_id == company_id)
+    if department_id:
+        query = query.filter(User.department_id == department_id)
     pagination = query.order_by(User.created_at.desc()).paginate(
         page=page, per_page=per_page, error_out=False
     )
@@ -58,6 +88,10 @@ def create_user():
     if existing:
         return jsonify({'success': False, 'message': 'Username already exists'}), 400
 
+    company_id, department_id, org_err = _resolve_org_assignment(data)
+    if org_err:
+        return jsonify({'success': False, 'message': org_err}), 400
+
     try:
         user = User(
             username=username,
@@ -65,6 +99,8 @@ def create_user():
             gender=data.get('gender', 'male'),
             phone=data.get('phone', ''),
             role_id=data.get('role_id'),
+            company_id=company_id,
+            department_id=department_id,
             is_active=data.get('is_active', True),
         )
         user.set_password(password)
@@ -98,6 +134,13 @@ def update_user(user_id):
     data = request.get_json()
     if not data:
         return jsonify({'success': False, 'message': 'Request data is empty'}), 400
+
+    if 'company_id' in data or 'department_id' in data:
+        company_id, department_id, org_err = _resolve_org_assignment(data, user)
+        if org_err:
+            return jsonify({'success': False, 'message': org_err}), 400
+        user.company_id = company_id
+        user.department_id = department_id
 
     try:
         if 'username' in data:

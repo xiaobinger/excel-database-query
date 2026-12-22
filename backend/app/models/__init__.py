@@ -2,6 +2,7 @@ from app.models.ssh_config import SshConfig
 from app.models.database import DatabaseConnection
 from app.models.script import Script
 from app.models.query_task import QueryTask
+from app.models.organization import Company, Department
 from app.models.role import Role
 from app.models.user import User
 from app.models.system_config import SystemConfig
@@ -22,7 +23,7 @@ from app.models.login_log import LoginLog
 from app.models.operation_log import OperationLog
 from app.models.workflow import Workflow, WorkflowRun, WorkflowRunNode
 
-__all__ = ['SshConfig', 'DatabaseConnection', 'Script', 'QueryTask', 'Role', 'User',
+__all__ = ['SshConfig', 'DatabaseConnection', 'Script', 'QueryTask', 'Company', 'Department', 'Role', 'User',
            'SystemConfig', 'AutoExportTask', 'AiConfig', 'AiStrategy', 'UserBehavior', 'AiSkill', 'SystemTaskBatch',
            'AiChat', 'AiChatMessage', 'BusinessSystem', 'SystemTask', 'SystemTaskExecution', 'ToolMemory',
            'Ticket', 'TicketComment', 'PayConfig', 'PayFlowTemplate', 'PayFlowExecution', 'PayFlowNodeExecution',

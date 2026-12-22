@@ -117,8 +117,10 @@ def create_share(chat_id):
         data['redacted'] = bool(options.get('redact', True))
         return jsonify({'success': True, 'data': data})
     except ValueError as exc:
+        db.session.rollback()
         return _err(str(exc))
     except PermissionError as exc:
+        db.session.rollback()
         return _err(str(exc), 403)
 
 
@@ -308,6 +310,9 @@ def plaza_list():
             ChatShare.plaza_status == 'approved',
             ChatShare.revoked_at.is_(None),
         )
+        # 按查看者角色配置的会话广场可见范围过滤
+        from app.services.org_scope_service import filter_plaza_shares
+        query = filter_plaza_shares(query, g.user)
         if q:
             like = f'%{q}%'
             query = query.filter(db.or_(
@@ -331,6 +336,8 @@ def plaza_list():
                 'description': share.plaza_description or '',
                 'ai_summary': share.ai_summary or '',
                 'sharer_name': (sharer.display_name or sharer.username) if sharer else '未知用户',
+                'sharer_company': (sharer.company.name if sharer and sharer.company else ''),
+                'sharer_department': (sharer.department.name if sharer and sharer.department else ''),
                 'block_count': share.block_count or 0,
                 'view_count': share.view_count or 0,
                 'fork_count': share.fork_count or 0,

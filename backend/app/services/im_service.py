@@ -14,6 +14,7 @@ from app.models.im import (
 from app.models.user import User
 from app.utils.helpers import beijing_isoformat
 from app.services.chat_share_service import user_has_menu_permission, get_system_flag
+from app.services.org_scope_service import can_access_user, scope_query_filter
 
 ONLINE_THRESHOLD_SECONDS = 40
 RECALL_WINDOW_SECONDS = 120
@@ -36,7 +37,12 @@ def _serialize_user_brief(user, online_map=None, star_ids=None):
         'username': user.username,
         'display_name': _display_name(user),
         'avatar': user.avatar or '',
+        'role_id': user.role_id,
         'role_name': user.role.name if user.role else '',
+        'company_id': user.company_id,
+        'company_name': user.company.name if user.company else '',
+        'department_id': user.department_id,
+        'department_name': user.department.name if user.department else '',
         'online': online,
         'starred': bool(star_ids and user.id in star_ids),
     }
@@ -72,6 +78,18 @@ class ImService:
         name = (name or '').strip()
         if not name:
             raise ValueError('请填写群聊名称')
+        owner = User.query.get(int(owner_id))
+        # 校验成员均在通讯录可见范围内
+        valid_targets = []
+        for uid in member_ids:
+            user = User.query.filter_by(id=uid, is_active=True).first()
+            if not user or not user_has_menu_permission(user, 'im'):
+                continue
+            if not can_access_user(owner, user, 'contact'):
+                raise PermissionError(f'{_display_name(user)} 不在您的通讯录可见范围内，无法拉入群聊')
+            valid_targets.append(user)
+        if not valid_targets:
+            raise ValueError('请至少选择一个群成员')
         conv = ImConversation(
             type='group', name=name[:120], owner_id=int(owner_id),
             pair_key=None, last_message_at=datetime.utcnow(),
@@ -81,12 +99,10 @@ class ImService:
         db.session.add(ImConversationMember(
             conversation_id=conv.id, user_id=int(owner_id), role='owner'
         ))
-        for uid in member_ids:
-            user = User.query.filter_by(id=uid, is_active=True).first()
-            if user and user_has_menu_permission(user, 'im'):
-                db.session.add(ImConversationMember(
-                    conversation_id=conv.id, user_id=uid, role='member'
-                ))
+        for user in valid_targets:
+            db.session.add(ImConversationMember(
+                conversation_id=conv.id, user_id=user.id, role='member'
+            ))
         sys_msg = ImMessage(
             conversation_id=conv.id,
             sender_id=None,
@@ -372,6 +388,8 @@ class ImService:
     @staticmethod
     def contacts(user, q=''):
         query = User.query.filter(User.is_active == True)  # noqa: E712
+        # 按角色配置的通讯录可见范围过滤（公司/部门/全部）
+        query = scope_query_filter(query, user, 'contact')
         if q:
             like = f'%{q.strip()}%'
             query = query.filter(or_(User.display_name.ilike(like), User.username.ilike(like)))
@@ -383,7 +401,10 @@ class ImService:
         online_map = ImService._presence_online_map([u.id for u in users])
         star_ids = {s.contact_id for s in ImStarContact.query.filter_by(user_id=user.id).all()}
         result = [_serialize_user_brief(u, online_map, star_ids) for u in users]
-        result.sort(key=lambda x: (not x['starred'], x['role_name'], x['display_name']))
+        result.sort(key=lambda x: (
+            not x['starred'], x['company_name'] or '未分配公司',
+            x['department_name'] or '未分配部门', x['role_name'], x['display_name'],
+        ))
         return result
 
     @staticmethod
@@ -397,9 +418,12 @@ class ImService:
             db.session.delete(existing)
             db.session.commit()
             return False
+        user = User.query.get(user_id)
         contact = User.query.get(contact_id)
         if not contact or contact.id == user_id:
             raise ValueError('无效的联系人')
+        if not can_access_user(user, contact, 'contact'):
+            raise PermissionError('该联系人不在您的通讯录可见范围内')
         db.session.add(ImStarContact(user_id=user_id, contact_id=contact_id))
         db.session.commit()
         return True
@@ -491,7 +515,7 @@ class ImService:
                 raise PermissionError('无权转发该消息')
 
         sender_name = _display_name(user)
-        targets = []  # (conv, dedupe_key)
+        targets = []  # [(conv, ...)]
         if recipient_ids:
             for rid in [int(r) for r in recipient_ids if str(r).isdigit()]:
                 if rid == user.id:
@@ -499,12 +523,27 @@ class ImService:
                 recipient = User.query.filter_by(id=rid, is_active=True).first()
                 if not recipient:
                     continue
+                if not can_access_user(user, recipient, 'share'):
+                    raise PermissionError(f'{_display_name(recipient)} 不在您的可分享范围内，无法转发')
                 targets.append(ImService.get_or_create_private(user.id, rid))
         if conversation_ids:
             for cid in [int(c) for c in conversation_ids if str(c).isdigit()]:
                 conv = ImService.get_conversation_for_user(cid, user.id)
-                if conv:
-                    targets.append(conv)
+                if not conv:
+                    continue
+                if conv.type == 'private':
+                    members = ImService.member_ids(conv.id)
+                    peer_id = next((i for i in members if i != user.id), None)
+                    peer = User.query.get(peer_id) if peer_id else None
+                    if peer and not can_access_user(user, peer, 'share'):
+                        continue
+                elif conv.type == 'group':
+                    # 群内其他成员需均在可分享范围内
+                    members = [i for i in ImService.member_ids(conv.id) if i != user.id]
+                    if any(not can_access_user(user, User.query.get(mid), 'share')
+                           for mid in members if User.query.get(mid)):
+                        continue
+                targets.append(conv)
 
         seen = set()
         results = []
@@ -582,6 +621,8 @@ class ImService:
             target = User.query.filter_by(id=uid, is_active=True).first()
             if not target or not (target.is_admin() or user_has_menu_permission(target, 'im')):
                 continue
+            if not can_access_user(user, target, 'contact'):
+                raise PermissionError(f'{_display_name(target)} 不在您的通讯录可见范围内，无法拉入群聊')
             db.session.add(ImConversationMember(conversation_id=conv_id, user_id=uid, role='member'))
             added.append(target)
         if added:

@@ -3,8 +3,19 @@ from app import db
 from app.models.role import Role
 from app.models.user import User
 from app.utils.auth import admin_required
+from app.services.org_scope_service import SCOPES
 
 role_bp = Blueprint('roles', __name__, url_prefix='/api/roles')
+
+_SCOPE_FIELDS = ('contact_scope', 'share_scope', 'plaza_scope')
+
+
+def _validate_scopes(data):
+    """校验范围字段取值，返回错误信息或 None。"""
+    for field in _SCOPE_FIELDS:
+        if field in data and data[field] not in SCOPES:
+            return f'{field} 取值非法，仅支持 department/company/all'
+    return None
 
 
 @role_bp.route('', methods=['GET'])
@@ -33,11 +44,18 @@ def create_role():
     if existing:
         return jsonify({'success': False, 'message': 'Role name already exists'}), 400
 
+    scope_err = _validate_scopes(data)
+    if scope_err:
+        return jsonify({'success': False, 'message': scope_err}), 400
+
     try:
         role = Role(
             name=name,
             description=data.get('description', ''),
             is_admin=data.get('is_admin', False),
+            contact_scope=data.get('contact_scope', 'all'),
+            share_scope=data.get('share_scope', 'all'),
+            plaza_scope=data.get('plaza_scope', 'all'),
         )
 
         if 'menu_permissions' in data:
@@ -75,6 +93,10 @@ def update_role(role_id):
     if not data:
         return jsonify({'success': False, 'message': 'Request data is empty'}), 400
 
+    scope_err = _validate_scopes(data)
+    if scope_err:
+        return jsonify({'success': False, 'message': scope_err}), 400
+
     try:
         if 'name' in data:
             new_name = data['name']
@@ -109,6 +131,10 @@ def update_role(role_id):
 
         if 'widget_permissions' in data:
             role.set_widget_permissions(data['widget_permissions'])
+
+        for field in _SCOPE_FIELDS:
+            if field in data:
+                setattr(role, field, data[field])
 
         db.session.commit()
 

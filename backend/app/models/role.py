@@ -18,6 +18,9 @@ class Role(db.Model):
     can_switch_model = db.Column(db.Boolean, default=False, comment='是否允许切换模型')
     model_permissions = db.Column(db.Text, comment='model permissions (JSON array, 存储可用的AI配置ID)')
     widget_permissions = db.Column(db.Text, comment='个性化插件权限(JSON数组，all表示全部)')
+    contact_scope = db.Column(db.String(20), default='all', comment='企业通讯录可见范围: department/company/all')
+    share_scope = db.Column(db.String(20), default='all', comment='可分享对象范围: department/company/all')
+    plaza_scope = db.Column(db.String(20), default='all', comment='会话广场可见范围: department/company/all')
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
     def get_menu_permissions(self):
@@ -88,6 +91,9 @@ class Role(db.Model):
             'can_switch_model': self.can_switch_model or False,
             'model_permissions': self.get_model_permissions(),
             'widget_permissions': self.get_widget_permissions(),
+            'contact_scope': self.contact_scope or 'all',
+            'share_scope': self.share_scope or 'all',
+            'plaza_scope': self.plaza_scope or 'all',
             'created_at': beijing_isoformat(self.created_at),
         }
 

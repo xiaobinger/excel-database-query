@@ -38,6 +38,7 @@ def create_app(config_name='default'):
         from app.models.query_task import QueryTask
         from app.models.auto_export_task import AutoExportTask
         from app.models.system_config import SystemConfig
+        from app.models.organization import Company, Department
         from app.models.role import Role
         from app.models.user import User
         from app.models.ai_config import AiConfig
@@ -216,6 +217,7 @@ def _register_blueprints(app):
     from app.routes.widget_routes import widget_bp
     from app.routes.workflow_routes import workflow_bp
     from app.routes.im_routes import im_bp
+    from app.routes.organization_routes import org_bp
     from app.routes.share_routes import share_bp, public_share_bp
 
     app.register_blueprint(ssh_bp)
@@ -250,6 +252,7 @@ def _register_blueprints(app):
     app.register_blueprint(widget_bp)
     app.register_blueprint(workflow_bp)
     app.register_blueprint(im_bp, url_prefix='/api/im')
+    app.register_blueprint(org_bp)
     app.register_blueprint(share_bp)
     app.register_blueprint(public_share_bp)
 

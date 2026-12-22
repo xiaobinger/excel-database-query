@@ -519,4 +519,15 @@ const share = {
   publicAccess: (token, data) => http.post(`/public/share/${token}/access`, data),
 }
 
-export default { auth, users, logs, roles, ssh, databases, scripts, query, export: exportApi, autoExport, system, download, tasks, ai, agent, mcp, openApi, business, systemTask, lookup, profitShare, tickets, pay, payFlow, workflow, dataDashboard, tokenStats, widgets, im, share }
+const org = {
+  companies: () => http.get('/org/companies'),
+  createCompany: (data) => http.post('/org/companies', data),
+  updateCompany: (id, data) => http.put(`/org/companies/${id}`, data),
+  deleteCompany: (id) => http.delete(`/org/companies/${id}`),
+  departments: (params) => http.get('/org/departments', { params }),
+  createDepartment: (data) => http.post('/org/departments', data),
+  updateDepartment: (id, data) => http.put(`/org/departments/${id}`, data),
+  deleteDepartment: (id) => http.delete(`/org/departments/${id}`),
+}
+
+export default { auth, users, logs, roles, org, ssh, databases, scripts, query, export: exportApi, autoExport, system, download, tasks, ai, agent, mcp, openApi, business, systemTask, lookup, profitShare, tickets, pay, payFlow, workflow, dataDashboard, tokenStats, widgets, im, share }

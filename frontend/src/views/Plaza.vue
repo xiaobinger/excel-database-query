@@ -3,7 +3,7 @@
     <div class="plaza-head">
       <div>
         <h2><i class="fas fa-bullhorn"></i> 会话广场</h2>
-        <p class="plaza-desc">同事公开分享并经管理员审核的 AI 对话，点击卡片可查看完整快照</p>
+        <p class="plaza-desc">同事公开分享并经管理员审核的 AI 对话，点击卡片可查看完整快照（可见范围由管理员在角色管理中配置：本公司/本部门/全部用户）</p>
       </div>
       <div class="plaza-search">
         <el-input v-model="keyword" placeholder="搜索标题、简介或来源会话" clearable @keyup.enter="handleSearch">
@@ -28,7 +28,7 @@
           <div v-if="item.description" class="plaza-card-desc">{{ item.description }}</div>
           <div v-else-if="item.ai_summary" class="plaza-card-desc">{{ item.ai_summary }}</div>
           <div class="plaza-card-meta">
-            <span><i class="fas fa-user"></i> {{ item.sharer_name }}</span>
+            <span><i class="fas fa-user"></i> {{ item.sharer_name }}<template v-if="item.sharer_company"> · {{ item.sharer_company }}</template><template v-if="item.sharer_department">/{{ item.sharer_department }}</template></span>
             <span><i class="fas fa-eye"></i> {{ item.view_count }}</span>
             <span><i class="fas fa-clone"></i> {{ item.fork_count }}</span>
             <span>{{ formatTime(item.reviewed_at || item.created_at) }}</span>

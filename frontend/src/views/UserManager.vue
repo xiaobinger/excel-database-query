@@ -5,6 +5,9 @@
         <div class="card-header">
           <span><i class="fas fa-users"></i> 用户管理</span>
           <div style="display: flex; gap: 10px; align-items: center;">
+            <el-button type="primary" size="small" plain @click="openOrgDialog">
+              <i class="fas fa-sitemap"></i> 组织架构
+            </el-button>
             <el-button v-hasPermi="['user:delete']" type="danger" size="small" :disabled="selectedRows.length === 0" @click="handleBatchDelete">
               <i class="fas fa-trash-alt"></i> 批量删除{{ selectedRows.length > 0 ? `(${selectedRows.length})` : '' }}
             </el-button>
@@ -45,6 +48,16 @@
               {{ row.role.name }}
             </el-tag>
             <span v-else style="color: #c0c4cc">-</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="公司" min-width="120" show-overflow-tooltip>
+          <template #default="{ row }">
+            {{ row.company_name || '-' }}
+          </template>
+        </el-table-column>
+        <el-table-column label="部门" min-width="120" show-overflow-tooltip>
+          <template #default="{ row }">
+            {{ row.department_name || '-' }}
           </template>
         </el-table-column>
         <el-table-column label="状态" width="100" align="center">
@@ -187,6 +200,22 @@
                 />
               </el-select>
             </el-form-item>
+            <el-row :gutter="20">
+              <el-col :span="12">
+                <el-form-item label="所属公司">
+                  <el-select v-model="form.company_id" clearable placeholder="请选择公司" style="width: 100%" @change="handleCompanyChange">
+                    <el-option v-for="c in companies" :key="c.id" :label="c.name" :value="c.id" />
+                  </el-select>
+                </el-form-item>
+              </el-col>
+              <el-col :span="12">
+                <el-form-item label="所属部门">
+                  <el-select v-model="form.department_id" clearable :disabled="!form.company_id" placeholder="请选择部门" style="width: 100%">
+                    <el-option v-for="d in departmentOptions" :key="d.id" :label="d.name" :value="d.id" />
+                  </el-select>
+                </el-form-item>
+              </el-col>
+            </el-row>
             <el-form-item label="查询选项">
               <el-select
                 v-model="form.script_ids"
@@ -246,11 +275,55 @@
         <el-button type="primary" :loading="submitting" @click="handleSubmit">确定</el-button>
       </template>
     </el-dialog>
+
+    <el-dialog v-model="orgDialogVisible" title="组织架构管理" width="820px" destroy-on-close>
+      <div class="org-toolbar">
+        <span class="org-tip">按「公司 → 部门」维护组织架构，可在用户编辑中设置归属；角色管理中可配置通讯录/分享/广场可见范围。</span>
+        <el-button type="primary" size="small" @click="handleCreateCompany">
+          <i class="fas fa-plus"></i> 新建公司
+        </el-button>
+      </div>
+      <el-table :data="companies" v-loading="orgLoading" stripe style="width: 100%">
+        <el-table-column prop="name" label="公司名称" min-width="140" show-overflow-tooltip />
+        <el-table-column label="部门" min-width="260">
+          <template #default="{ row }">
+            <div class="org-dept-list">
+              <el-tag
+                v-for="d in (row.departments || [])"
+                :key="d.id"
+                size="small"
+                closable
+                @close="handleDeleteDepartment(row, d)"
+                @dblclick="handleRenameDepartment(row, d)"
+                :title="'双击重命名，点击 × 删除'"
+              >
+                {{ d.name }}<span class="dept-count">({{ d.user_count || 0 }})</span>
+              </el-tag>
+              <span v-if="!(row.departments || []).length" class="org-empty">暂无部门</span>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column label="用户数" width="80" align="center">
+          <template #default="{ row }">{{ row.user_count || 0 }}</template>
+        </el-table-column>
+        <el-table-column label="操作" width="250" align="center">
+          <template #default="{ row }">
+            <el-button size="small" type="primary" text @click="handleCreateDepartment(row)">加部门</el-button>
+            <el-button size="small" type="primary" text @click="handleRenameCompany(row)">重命名</el-button>
+            <el-button size="small" type="danger" text @click="handleDeleteCompany(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <el-empty v-if="!orgLoading && !companies.length" description="暂无公司，请先新建公司" />
+      <template #footer>
+        <el-button @click="orgDialogVisible = false">关闭</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted } from 'vue'
 import api from '../api'
 import { useAppStore } from '../stores'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -269,6 +342,14 @@ const userList = ref([])
 const roleList = ref([])
 const autoTaskList = ref([])
 const systemTaskList = ref([])
+const companies = ref([])
+const orgDialogVisible = ref(false)
+const orgLoading = ref(false)
+
+const departmentOptions = computed(() => {
+  const c = companies.value.find(item => item.id === form.company_id)
+  return c ? (c.departments || []) : []
+})
 
 const defaultForm = {
   username: '',
@@ -278,6 +359,8 @@ const defaultForm = {
   gender: 'male',
   phone: '',
   role_id: null,
+  company_id: null,
+  department_id: null,
   script_ids: [],
   auto_task_ids: [],
   system_task_ids: [],
@@ -307,16 +390,18 @@ const rules = {
 async function fetchData() {
   loading.value = true
   try {
-    const [usersRes, rolesRes, autoRes, sysRes] = await Promise.all([
+    const [usersRes, rolesRes, autoRes, sysRes, orgRes] = await Promise.all([
       api.users.list(),
       api.roles.list(),
       api.autoExport.list(),
-      api.systemTask.list()
+      api.systemTask.list(),
+      api.org.companies()
     ])
     userList.value = usersRes.data || []
     roleList.value = rolesRes.data || []
     autoTaskList.value = autoRes.data || []
     systemTaskList.value = sysRes.data || []
+    companies.value = orgRes.data || []
   } catch {
   } finally {
     loading.value = false
@@ -335,6 +420,8 @@ function openDialog(row) {
       gender: row.gender || 'male',
       phone: row.phone || '',
       role_id: row.role_id,
+      company_id: row.company_id || null,
+      department_id: row.department_id || null,
       script_ids: row.script_ids || [],
       auto_task_ids: row.auto_task_ids || [],
       system_task_ids: row.system_task_ids || [],
@@ -359,6 +446,8 @@ async function handleSubmit() {
         gender: form.gender,
         phone: form.phone,
         role_id: form.role_id,
+        company_id: form.company_id || null,
+        department_id: form.department_id || null,
         script_ids: form.script_ids,
         auto_task_ids: form.auto_task_ids,
         system_task_ids: form.system_task_ids
@@ -468,6 +557,130 @@ async function handleDeleteAll() {
   }
 }
 
+function handleCompanyChange(val) {
+  if (!val) {
+    form.department_id = null
+    return
+  }
+  const c = companies.value.find(item => item.id === val)
+  const depts = c ? (c.departments || []) : []
+  if (form.department_id && !depts.some(d => d.id === form.department_id)) {
+    form.department_id = null
+  }
+}
+
+async function openOrgDialog() {
+  orgDialogVisible.value = true
+  await loadCompanies()
+}
+
+async function loadCompanies() {
+  orgLoading.value = true
+  try {
+    const res = await api.org.companies()
+    companies.value = res.data || []
+  } catch {
+  } finally {
+    orgLoading.value = false
+  }
+}
+
+async function handleCreateCompany() {
+  try {
+    const { value } = await ElMessageBox.prompt('请输入公司名称', '新建公司', {
+      confirmButtonText: '确定',
+      cancelButtonText: '取消',
+      inputValidator: v => !!(v && v.trim()) || '公司名称不能为空'
+    })
+    await api.org.createCompany({ name: value.trim() })
+    ElMessage.success('公司创建成功')
+    await loadCompanies()
+  } catch (e) {
+  }
+}
+
+async function handleRenameCompany(row) {
+  try {
+    const { value } = await ElMessageBox.prompt('请输入新的公司名称', '重命名公司', {
+      confirmButtonText: '确定',
+      cancelButtonText: '取消',
+      inputValue: row.name,
+      inputValidator: v => !!(v && v.trim()) || '公司名称不能为空'
+    })
+    await api.org.updateCompany(row.id, { name: value.trim() })
+    ElMessage.success('公司已更新')
+    await loadCompanies()
+    fetchData()
+  } catch (e) {
+  }
+}
+
+async function handleDeleteCompany(row) {
+  try {
+    await ElMessageBox.confirm(`确定删除公司「${row.name}」吗？`, '删除公司', {
+      confirmButtonText: '确定',
+      cancelButtonText: '取消',
+      type: 'warning'
+    })
+    await api.org.deleteCompany(row.id)
+    ElMessage.success('公司已删除')
+    await loadCompanies()
+    fetchData()
+  } catch (e) {
+    if (e && e !== 'cancel' && e !== 'close') {
+      ElMessage.error(e?.response?.data?.message || e?.message || '删除失败')
+    }
+  }
+}
+
+async function handleCreateDepartment(company) {
+  try {
+    const { value } = await ElMessageBox.prompt(`为「${company.name}」新增部门`, '新建部门', {
+      confirmButtonText: '确定',
+      cancelButtonText: '取消',
+      inputValidator: v => !!(v && v.trim()) || '部门名称不能为空'
+    })
+    await api.org.createDepartment({ company_id: company.id, name: value.trim() })
+    ElMessage.success('部门创建成功')
+    await loadCompanies()
+  } catch (e) {
+  }
+}
+
+async function handleRenameDepartment(company, dept) {
+  try {
+    const { value } = await ElMessageBox.prompt('请输入新的部门名称', '重命名部门', {
+      confirmButtonText: '确定',
+      cancelButtonText: '取消',
+      inputValue: dept.name,
+      inputValidator: v => !!(v && v.trim()) || '部门名称不能为空'
+    })
+    await api.org.updateDepartment(dept.id, { company_id: company.id, name: value.trim() })
+    ElMessage.success('部门已更新')
+    await loadCompanies()
+    fetchData()
+  } catch (e) {
+  }
+}
+
+async function handleDeleteDepartment(company, dept) {
+  try {
+    await ElMessageBox.confirm(`确定删除部门「${dept.name}」吗？`, '删除部门', {
+      confirmButtonText: '确定',
+      cancelButtonText: '取消',
+      type: 'warning'
+    })
+    await api.org.deleteDepartment(dept.id)
+    ElMessage.success('部门已删除')
+    await loadCompanies()
+    fetchData()
+  } catch (e) {
+    if (e && e !== 'cancel' && e !== 'close') {
+      ElMessage.error(e?.response?.data?.message || e?.message || '删除失败')
+    }
+  }
+}
+
 onMounted(() => {
   fetchData()
   store.fetchScripts()
@@ -485,6 +698,37 @@ onMounted(() => {
   justify-content: space-between;
   font-size: 16px;
   font-weight: 600;
+}
+
+.org-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.org-tip {
+  color: #909399;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.org-dept-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dept-count {
+  margin-left: 3px;
+  color: #909399;
+  font-size: 11px;
+}
+
+.org-empty {
+  color: #c0c4cc;
+  font-size: 12px;
 }
 
 .card-header i {

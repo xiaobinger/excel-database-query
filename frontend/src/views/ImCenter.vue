@@ -267,34 +267,12 @@
           <div class="im-contact-list">
             <div v-if="!store.contactsLoaded" class="im-empty-small">加载通讯录...</div>
             <div v-else-if="!filteredContacts.length" class="im-empty-small">暂无符合条件的同事</div>
-            <div
-              v-for="c in filteredContacts"
-              :key="c.id"
-              class="im-contact-item"
-              :class="{ star: c.starred }"
-              @click="startPrivateChat(c)"
-            >
-              <div class="im-avatar">
-                <img v-if="c.avatar" :src="`/api/auth/avatar/${c.avatar}`" alt="" />
-                <i v-else class="fas fa-user"></i>
-                <span v-if="c.online" class="online-dot"></span>
-              </div>
-              <div class="im-contact-main">
-                <div class="im-contact-name">{{ c.display_name }}</div>
-                <div class="im-contact-sub">
-                  <span>{{ c.role_name || '员工' }}</span>
-                  <span v-if="c.online" class="online-text">在线</span>
-                </div>
-              </div>
-              <el-button
-                text
-                size="small"
-                :title="c.starred ? '取消星标' : '设为星标/常用'"
-                @click.stop="store.toggleStar(c)"
-              >
-                <i class="fas fa-star" :class="{ 'starred-icon': c.starred }"></i>
-              </el-button>
-            </div>
+            <ContactTree
+              v-else
+              :contacts="filteredContacts"
+              @pick="startPrivateChat"
+              @star="starContact"
+            />
           </div>
         </aside>
       </div>
@@ -427,6 +405,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { useImStore } from '../stores/im'
 import { useAppStore } from '../stores'
 import ShareViewerDialog from '../components/share/ShareViewerDialog.vue'
+import ContactTree from '../components/share/ContactTree.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -540,6 +519,12 @@ async function startPrivateChat(contact) {
     mobileChatOpen.value = true
     mobileContactsOpen.value = false
     scrollToBottom()
+  } catch {}
+}
+
+async function starContact(contact) {
+  try {
+    await store.toggleStar(contact)
   } catch {}
 }
 

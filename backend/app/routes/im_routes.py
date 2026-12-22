@@ -76,6 +76,9 @@ def im_open_private():
             return _err('联系人不存在或已停用')
         if peer.id == g.user.id:
             return _err('不能与自己创建会话')
+        from app.services.org_scope_service import can_access_user
+        if not can_access_user(g.user, peer, 'contact'):
+            return _err('该联系人不在您的通讯录可见范围内', 403)
         conv = ImService.get_or_create_private(g.user.id, peer.id)
         data = ImService.serialize_conversation(conv, g.user)
         return jsonify({'success': True, 'data': data})
