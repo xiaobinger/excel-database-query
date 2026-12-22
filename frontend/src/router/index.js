@@ -9,6 +9,12 @@ const routes = [
     meta: { public: true }
   },
   {
+    path: '/share/:token',
+    name: 'ShareExternal',
+    component: () => import('../views/ShareExternal.vue'),
+    meta: { public: true }
+  },
+  {
     path: '/',
     component: () => import('../components/Layout.vue'),
     children: [
@@ -28,6 +34,9 @@ const routes = [
       { path: 'login-logs', name: 'LoginLogs', component: () => import('../views/LoginLogs.vue'), meta: { menu: 'login_logs', title: '登录日志' } },
       { path: 'operation-logs', name: 'OperationLogs', component: () => import('../views/OperationLogs.vue'), meta: { menu: 'operation_logs', title: '操作日志' } },
       { path: 'ai-chat', name: 'AiChat', component: () => import('../views/AiChat.vue'), meta: { menu: 'ai_chat', title: 'AI 助手' } },
+      { path: 'im', name: 'ImCenter', component: () => import('../views/ImCenter.vue'), meta: { menu: 'im', title: '内部消息' } },
+      { path: 'plaza', name: 'Plaza', component: () => import('../views/Plaza.vue'), meta: { menu: 'plaza', title: '会话广场' } },
+      { path: 'share-admin', name: 'ShareAdmin', component: () => import('../views/ShareAdmin.vue'), meta: { menu: 'share_admin', title: '分享管理' } },
       { path: 'ai-sessions', name: 'AiSessionManager', component: () => import('../views/AiSessionManager.vue'), meta: { menu: 'ai_sessions', title: 'AI会话管理' } },
       { path: 'skills', name: 'Skills', component: () => import('../views/SkillManager.vue'), meta: { menu: 'skills', title: 'Skills' } },
       { path: 'agents', name: 'Agents', component: () => import('../views/AgentManager.vue'), meta: { menu: 'agent_manager', title: 'Agent 管理' } },

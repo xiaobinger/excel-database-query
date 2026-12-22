@@ -472,4 +472,51 @@ const widgets = {
   deleteSticker: () => http.delete('/widgets/sticker'),
 }
 
-export default { auth, users, logs, roles, ssh, databases, scripts, query, export: exportApi, autoExport, system, download, tasks, ai, agent, mcp, openApi, business, systemTask, lookup, profitShare, tickets, pay, payFlow, workflow, dataDashboard, tokenStats, widgets }
+const im = {
+  settings: () => http.get('/im/settings'),
+  contacts: (params) => http.get('/im/contacts', { params }),
+  starContact: (id, starred) => http.post(`/im/contacts/${id}/star`, { starred }),
+  conversations: () => http.get('/im/conversations'),
+  openPrivate: (userId) => http.post('/im/conversations/private', { user_id: userId }),
+  createGroup: (data) => http.post('/im/conversations/group', data),
+  updateConversation: (id, data) => http.put(`/im/conversations/${id}`, data),
+  addMembers: (id, userIds) => http.post(`/im/conversations/${id}/members`, { user_ids: userIds }),
+  removeMember: (id, uid) => http.delete(`/im/conversations/${id}/members/${uid}`),
+  getMessages: (id, params) => http.get(`/im/conversations/${id}/messages`, { params }),
+  sendMessage: (id, data) => http.post(`/im/conversations/${id}/messages`, data),
+  markRead: (id, lastMessageId) => http.post(`/im/conversations/${id}/read`, { last_message_id: lastMessageId }),
+  recall: (msgId) => http.post(`/im/messages/${msgId}/recall`),
+  forwardMessages: (data) => http.post('/im/messages/forward', data),
+  poll: (params) => http.get('/im/poll', { params }),
+  search: (q) => http.get('/im/search', { params: { q } }),
+  streamUrl: (afterId, activeConv) => {
+    const token = localStorage.getItem('token') || ''
+    let url = `/api/im/stream?token=${encodeURIComponent(token)}&after_message_id=${afterId || 0}`
+    if (activeConv) url += `&active_conversation_id=${activeConv}`
+    return url
+  },
+}
+
+const share = {
+  preview: (chatId, data) => http.post(`/ai/chats/${chatId}/share/preview`, data),
+  create: (chatId, data) => http.post(`/ai/chats/${chatId}/share`, data),
+  summary: (chatId, data) => http.post(`/ai/chats/${chatId}/share/summary`, data),
+  get: (id) => http.get(`/shares/${id}`),
+  revoke: (id) => http.post(`/shares/${id}/revoke`),
+  fork: (id) => http.post(`/shares/${id}/fork`),
+  imageLog: (id, data) => http.post(`/shares/${id}/image-log`, data),
+  createExternalLink: (id, data) => http.post(`/shares/${id}/external-link`, data),
+  deleteExternalLink: (id) => http.delete(`/shares/${id}/external-link`),
+  submitPlaza: (id, data) => http.post(`/shares/${id}/plaza`, data),
+  withdrawPlaza: (id) => http.delete(`/shares/${id}/plaza`),
+  plaza: (params) => http.get('/plaza', { params }),
+  adminShares: (params) => http.get('/ai/admin/shares', { params }),
+  adminShareDetail: (id) => http.get(`/ai/admin/shares/${id}/detail`),
+  adminPendingPlaza: () => http.get('/ai/admin/plaza/pending'),
+  adminReviewPlaza: (id, data) => http.post(`/ai/admin/plaza/${id}/review`, data),
+  adminImageAudits: (params) => http.get('/ai/admin/share-audits/image', { params }),
+  publicMeta: (token) => http.get(`/public/share/${token}`),
+  publicAccess: (token, data) => http.post(`/public/share/${token}/access`, data),
+}
+
+export default { auth, users, logs, roles, ssh, databases, scripts, query, export: exportApi, autoExport, system, download, tasks, ai, agent, mcp, openApi, business, systemTask, lookup, profitShare, tickets, pay, payFlow, workflow, dataDashboard, tokenStats, widgets, im, share }

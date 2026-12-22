@@ -46,6 +46,9 @@ ALL_MENU_ITEMS = [
     {"path": "/data-dashboard", "title": "运营数据看板", "icon": "fa-chart-line", "permission": "data_dashboard"},
     {"path": "/login-logs", "title": "登录日志", "icon": "fa-sign-in-alt", "permission": "login_logs"},
     {"path": "/operation-logs", "title": "操作日志", "icon": "fa-clipboard-list", "permission": "operation_logs"},
+    {"path": "/im", "title": "内部消息", "icon": "fa-comments", "permission": "im"},
+    {"path": "/plaza", "title": "会话广场", "icon": "fa-bullhorn", "permission": "plaza"},
+    {"path": "/share-admin", "title": "分享管理", "icon": "fa-share-alt", "permission": "share_admin"},
 ]
 
 # 默认菜单配置
@@ -67,6 +70,11 @@ DEFAULT_MENU_CONFIG = [
         {"path": "/ai-chat", "title": "AI 助手", "icon": "fa-robot", "permission": "ai_chat", "visible": True},
         {"path": "/ai-sessions", "title": "AI会话管理", "icon": "fa-comments", "permission": "ai_sessions", "visible": True},
         {"path": "/skills", "title": "Skills", "icon": "fa-brain", "permission": "skills", "visible": True},
+    ]},
+    {"type": "group", "title": "协作分享", "icon": "fa-share-alt", "visible": True, "children": [
+        {"path": "/im", "title": "内部消息", "icon": "fa-comments", "permission": "im", "visible": True},
+        {"path": "/plaza", "title": "会话广场", "icon": "fa-bullhorn", "permission": "plaza", "visible": True},
+        {"path": "/share-admin", "title": "分享管理", "icon": "fa-share-alt", "permission": "share_admin", "visible": True},
     ]},
     {"type": "group", "title": "系统管理", "icon": "fa-cog", "visible": True, "children": [
         {"path": "/system", "title": "系统配置", "icon": "fa-cog", "permission": "system", "visible": True},
@@ -284,6 +292,9 @@ MERGE_TRACK_KEY = 'menu_config_merged_items'
 MERGE_NEW_ITEMS = [
     {"path": "/token-stats", "title": "Token统计", "icon": "fa-coins", "permission": "token_stats", "group": "系统管理"},
     {"path": "/workflows", "title": "混合工作流", "icon": "fa-project-diagram", "permission": "workflows", "group": "系统管理"},
+    {"path": "/im", "title": "内部消息", "icon": "fa-comments", "permission": "im", "group": "协作分享"},
+    {"path": "/plaza", "title": "会话广场", "icon": "fa-bullhorn", "permission": "plaza", "group": "协作分享"},
+    {"path": "/share-admin", "title": "分享管理", "icon": "fa-share-alt", "permission": "share_admin", "group": "协作分享"},
 ]
 
 
@@ -335,7 +346,8 @@ def merge_new_menu_items(app):
                 group = next((g for g in menu_config if isinstance(g, dict)
                               and g.get('type') == 'group' and g.get('title') == group_title), None)
                 if group is None:
-                    group = {"type": "group", "title": group_title, "icon": "fa-cog",
+                    group_icon = "fa-share-alt" if group_title == "协作分享" else "fa-cog"
+                    group = {"type": "group", "title": group_title, "icon": group_icon,
                              "visible": True, "children": []}
                     menu_config.append(group)
                 group.setdefault('children', []).append(item)

@@ -39,6 +39,9 @@ export const ALL_MENU_ITEMS = [
  { path: '/token-stats', title: 'Token统计', icon: 'fa-coins', permission: 'token_stats' },
   { path: '/workflows', title: '混合工作流', icon: 'fa-project-diagram', permission: 'workflows' },
   { path: '/system-map', title: '系统地图', icon: 'fa-sitemap', permission: 'system_map' },
+  { path: '/im', title: '内部消息', icon: 'fa-comments', permission: 'im' },
+  { path: '/plaza', title: '会话广场', icon: 'fa-bullhorn', permission: 'plaza' },
+  { path: '/share-admin', title: '分享管理', icon: 'fa-shield-alt', permission: 'share_admin' },
 ]
 
 // 默认菜单配置（含分组结构，首次加载时使用）
@@ -60,6 +63,11 @@ export const DEFAULT_MENU_CONFIG = [
     { path: '/ai-chat', title: 'AI 助手', icon: 'fa-robot', permission: 'ai_chat', visible: true },
     { path: '/ai-sessions', title: 'AI会话管理', icon: 'fa-comments', permission: 'ai_sessions', visible: true },
     { path: '/skills', title: 'Skills', icon: 'fa-brain', permission: 'skills', visible: true },
+  ]},
+  { type: 'group', title: '协作分享', icon: 'fa-share-alt', visible: true, children: [
+    { path: '/im', title: '内部消息', icon: 'fa-comments', permission: 'im', visible: true },
+    { path: '/plaza', title: '会话广场', icon: 'fa-bullhorn', permission: 'plaza', visible: true },
+    { path: '/share-admin', title: '分享管理', icon: 'fa-shield-alt', permission: 'share_admin', visible: true },
   ]},
   { type: 'group', title: '系统管理', icon: 'fa-cog', visible: true, children: [
     { path: '/system', title: '系统配置', icon: 'fa-cog', permission: 'system', visible: true },

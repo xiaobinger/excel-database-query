@@ -57,11 +57,18 @@ def create_app(config_name='default'):
         from app.models.pay_config import PayConfig
         from app.models.dashboard import DashboardQuickQuery
         from app.models.workflow import Workflow, WorkflowRun, WorkflowRunNode
+        from app.models.im import (
+            ImConversation, ImConversationMember, ImMessage, ImPresence, ImStarContact,
+        )
+        from app.models.chat_share import (
+            ChatShare, ChatShareDelivery, ChatShareImageLog, ChatShareExternalLog,
+        )
         db.create_all()
         _auto_migrate(app)
         _migrate_ticket_comments_nullable(app)
         _migrate_api_call_log_columns(app)
         _migrate_api_call_log_session(app)
+        _migrate_im_share_longtext(app)
         _init_default_admin(app)
         from app.routes.system_routes import merge_new_menu_items
         merge_new_menu_items(app)
@@ -208,6 +215,8 @@ def _register_blueprints(app):
     from app.routes.log_routes import log_bp
     from app.routes.widget_routes import widget_bp
     from app.routes.workflow_routes import workflow_bp
+    from app.routes.im_routes import im_bp
+    from app.routes.share_routes import share_bp, public_share_bp
 
     app.register_blueprint(ssh_bp)
     app.register_blueprint(database_bp)
@@ -240,6 +249,9 @@ def _register_blueprints(app):
     app.register_blueprint(log_bp)
     app.register_blueprint(widget_bp)
     app.register_blueprint(workflow_bp)
+    app.register_blueprint(im_bp, url_prefix='/api/im')
+    app.register_blueprint(share_bp)
+    app.register_blueprint(public_share_bp)
 
 
 def _register_error_handlers(app):
@@ -500,6 +512,45 @@ def _migrate_api_call_log_columns(app):
             pass
 
 
+def _migrate_im_share_longtext(app):
+    """将 IM 合并转发 / 分享快照等可能超长的列扩容为 MEDIUMTEXT（幂等，仅 MySQL）。"""
+    import os
+    if app.debug and os.environ.get('WERKZEUG_RUN_MAIN') is None:
+        return
+    try:
+        from sqlalchemy import inspect, text
+        if db.engine.dialect.name != 'mysql':
+            return
+        inspector = inspect(db.engine)
+        targets = [
+            ('chat_shares', 'snapshot', '分享快照JSON，MEDIUMTEXT'),
+            ('chat_shares', 'sensitive_hits', '敏感命中JSON，MEDIUMTEXT'),
+            ('im_messages', 'payload', 'IM消息扩展负载JSON，MEDIUMTEXT'),
+        ]
+        for table_name, col_name, comment in targets:
+            if not inspector.has_table(table_name):
+                continue
+            columns = {c['name']: c for c in inspector.get_columns(table_name)}
+            col = columns.get(col_name)
+            if col is None:
+                continue
+            col_type = str(col.get('type', '')).upper()
+            if 'MEDIUMTEXT' in col_type or 'LONGTEXT' in col_type:
+                continue
+            if 'TEXT' in col_type:
+                db.session.execute(text(
+                    f"ALTER TABLE {table_name} MODIFY COLUMN {col_name} MEDIUMTEXT COMMENT '{comment}'"
+                ))
+                db.session.commit()
+                app.logger.info(f'Migration: {table_name}.{col_name} 已扩容为 MEDIUMTEXT')
+    except Exception as e:
+        app.logger.warning(f'迁移IM/分享长文本列失败: {e}')
+        try:
+            db.session.rollback()
+        except Exception:
+            pass
+
+
 def _migrate_api_call_log_session(app):
     """api_call_logs.session_id 的索引创建与历史数据回填。
 
@@ -584,7 +635,7 @@ def _init_default_admin(app):
         # 确保管理员角色包含新菜单权限
         try:
             menus = json.loads(admin_role.menu_permissions) if admin_role.menu_permissions else []
-            new_menus = ['ai_chat', 'ai_sessions', 'skills', 'agent_manager', 'mcp_servers', 'open_api', 'cache_stats', 'business_systems', 'system_tasks', 'profit_share', 'tickets', 'system_map', 'pay_withdraw', 'pay_flow', 'pay_flow_executions', 'data_dashboard', 'ticket_analytics', 'token_stats', 'workflows']
+            new_menus = ['ai_chat', 'ai_sessions', 'skills', 'agent_manager', 'mcp_servers', 'open_api', 'cache_stats', 'business_systems', 'system_tasks', 'profit_share', 'tickets', 'system_map', 'pay_withdraw', 'pay_flow', 'pay_flow_executions', 'data_dashboard', 'ticket_analytics', 'token_stats', 'workflows', 'im', 'share_admin', 'plaza']
             updated = False
             for m in new_menus:
                 if m not in menus:

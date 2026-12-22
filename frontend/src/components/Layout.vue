@@ -92,6 +92,13 @@
             </el-tag>
           </el-tooltip>
           <ThemeSwitch />
+          <el-tooltip v-if="imEntryVisible" content="内部消息" placement="bottom">
+            <el-badge :value="im.unreadTotal" :max="99" :hidden="!im.unreadTotal" class="im-entry-badge">
+              <button type="button" class="im-entry-btn" @click="router.push('/im')">
+                <i class="fas fa-comments"></i>
+              </button>
+            </el-badge>
+          </el-tooltip>
           <TaskBadge />
           <el-dropdown trigger="click" @command="handleUserCommand">
             <div class="user-info">
@@ -365,6 +372,7 @@ import { useRoute, useRouter } from 'vue-router'
 import api from '../api'
 import { useAppStore } from '../stores'
 import { useTaskMonitorStore } from '../stores/taskMonitor'
+import { useImStore } from '../stores/im'
 import { ElMessage } from 'element-plus'
 import ThemeSwitch from './ThemeSwitch.vue'
 import TagsView from './TagsView.vue'
@@ -388,6 +396,11 @@ const route = useRoute()
 const router = useRouter()
 const store = useAppStore()
 const monitor = useTaskMonitorStore()
+const im = useImStore()
+const imEntryVisible = computed(() => {
+  if (!im.initialized) return false
+  return Boolean(im.settings?.can_use_im)
+})
 const widgetStore = useWidgetsStore()
 const isCollapsed = ref(localStorage.getItem('sidebar_collapsed') === 'true')
 const serverOnline = ref(false)
@@ -761,11 +774,14 @@ onMounted(() => {
   loadMyTokens()
   // 启动任务监控轮询
   monitor.start()
+  // 启动内部消息（内部会校验权限开关）
+  im.start()
 })
 
 onUnmounted(() => {
   if (serverTimer) { clearInterval(serverTimer); serverTimer = null }
   monitor.stop()
+  im.stop()
 })
 </script>
 
@@ -820,6 +836,28 @@ onUnmounted(() => {
   font-size: 16px;
   width: 20px;
   text-align: center;
+}
+
+.im-entry-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 4px;
+}
+
+.im-entry-btn {
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: all 0.2s;
+}
+
+.im-entry-btn:hover {
+  color: var(--el-color-primary);
+  border-color: var(--el-color-primary);
 }
 
 .layout-header {

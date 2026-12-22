@@ -16,6 +16,7 @@
           class="chat-item"
           :class="{ active: currentChatId === chat.id }"
           @click="selectChat(chat.id)"
+          @contextmenu.prevent.stop="openChatContextMenu($event, chat)"
         >
           <div class="chat-item-title">{{ chat.title || '新对话' }}</div>
           <el-dropdown v-if="isAdmin" trigger="click" class="chat-item-del" @command="(cmd) => handleDeleteCommand(cmd, chat.id)">
@@ -68,8 +69,33 @@
       </div>
 
       <template v-else>
+        <div v-if="multiSelectMode" class="share-select-bar">
+          <span class="share-select-count">已选 {{ selectedMessageIds.length }} 条</span>
+          <el-button size="small" text @click="selectAllMessages">全选</el-button>
+          <el-button size="small" text @click="selectedMessageIds = []">清空</el-button>
+          <el-button size="small" type="primary" :disabled="!selectedMessageIds.length" @click="shareSelectedMessages">
+            <i class="fas fa-share-alt"></i> 分享选中
+          </el-button>
+          <el-button size="small" text @click="exitMultiSelect">取消</el-button>
+        </div>
         <div class="messages-area" ref="messagesRef">
-          <div v-for="msg in messages" :key="msg.id" class="message" :class="[msg.role, { streaming: msg._streaming }]" @mouseenter="msg._showActions = true" @mouseleave="msg._showActions = false">
+          <div
+            v-for="msg in messages"
+            :key="msg.id"
+            class="message"
+            :class="[msg.role, { streaming: msg._streaming, 'multi-selectable': multiSelectMode && isShareableMessage(msg), 'multi-selected': multiSelectMode && selectedMessageIds.includes(msg.id) }]"
+            @mouseenter="msg._showActions = true"
+            @mouseleave="msg._showActions = false"
+            @contextmenu.prevent="openMessageContextMenu($event, msg)"
+            @click="multiSelectMode && isShareableMessage(msg) && toggleMessageSelect(msg.id)"
+          >
+            <el-checkbox
+              v-if="multiSelectMode && isShareableMessage(msg)"
+              class="msg-select-checkbox"
+              :model-value="selectedMessageIds.includes(msg.id)"
+              @click.stop
+              @change="toggleMessageSelect(msg.id)"
+            />
             <div class="message-avatar">
               <img v-if="msg.role === 'user' && userAvatarUrl" :src="userAvatarUrl" class="message-avatar-img" alt="" />
               <i v-else :class="msg.role === 'user' ? 'fas fa-user' : 'fas fa-robot'"></i>
@@ -79,6 +105,17 @@
               <div v-if="!msg._streaming && formatMsgTime(msg.created_at)" class="message-time">{{ formatMsgTime(msg.created_at) }}</div>
               <!-- 消息操作按钮（悬浮显示，执行中的任务不显示操作按钮） -->
               <div class="message-actions" v-show="msg._showActions && !msg._executing">
+                <!-- 分享按钮（仅非多选模式下可用） -->
+                <el-button
+                  v-if="canShare && !multiSelectMode && isShareableMessage(msg)"
+                  text
+                  size="small"
+                  class="msg-action-btn"
+                  title="分享此消息"
+                  @click.stop="openMessageShare(msg)"
+                >
+                  <i class="fas fa-share-alt"></i>
+                </el-button>
                 <!-- 复制按钮（有内容的消息均可复制） -->
                 <el-button v-if="msg.content" text size="small" class="msg-action-btn" title="复制内容" @click.stop="copyMessageContent(msg)">
                   <i class="fas fa-copy"></i>
@@ -1492,6 +1529,34 @@
         </div>
       </template>
     </el-dialog>
+
+    <ShareDialog
+      v-model:visible="shareDialogVisible"
+      :chat-id="shareTarget.chatId"
+      :chat-title="shareTarget.chatTitle"
+      :scope="shareTarget.scope"
+      :message-ids="shareTarget.messageIds"
+      @sent="onShareSent"
+    />
+
+    <Teleport to="body">
+      <div v-if="ctxMenu.visible" class="share-ctx-mask" @click="closeCtxMenu" @contextmenu.prevent="closeCtxMenu"></div>
+      <div v-if="ctxMenu.visible" class="share-ctx-menu" :style="{ left: ctxMenu.x + 'px', top: ctxMenu.y + 'px' }">
+        <template v-if="ctxMenu.type === 'chat'">
+          <button type="button" class="share-ctx-item" @click="ctxShareChat">
+            <i class="fas fa-share-alt"></i> 分享整个会话
+          </button>
+        </template>
+        <template v-else>
+          <button type="button" class="share-ctx-item" @click="ctxShareMessage">
+            <i class="fas fa-share-alt"></i> 分享此消息
+          </button>
+          <button type="button" class="share-ctx-item" @click="ctxMultiSelect">
+            <i class="fas fa-check-square"></i> 多选消息
+          </button>
+        </template>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -1503,6 +1568,8 @@ import api from '../api'
 import { useAppStore } from '../stores'
 import { marked } from 'marked'
 import ProviderLogo from '../components/ProviderLogo.vue'
+import ShareDialog from '../components/share/ShareDialog.vue'
+import { useRoute } from 'vue-router'
 import hljs from 'highlight.js'
 
 // 配置 marked
@@ -1519,8 +1586,128 @@ marked.setOptions({
   gfm: true,
 })
 
+const route = useRoute()
 const chats = ref([])
 const currentChatId = ref(null)
+
+// ---------------------------------------------------------------------------
+// 会话分享 / 消息多选分享
+// ---------------------------------------------------------------------------
+const canShare = ref(false)
+const shareDialogVisible = ref(false)
+const shareTarget = reactive({ chatId: null, chatTitle: '', scope: 'session', messageIds: [] })
+const multiSelectMode = ref(false)
+const selectedMessageIds = ref([])
+const ctxMenu = reactive({ visible: false, x: 0, y: 0, type: 'chat', chat: null, msg: null })
+
+function isShareableMessage(msg) {
+  if (!msg || msg.role === 'system') return false
+  if (msg._temp || msg._streaming) return false
+  return typeof msg.id === 'number' && msg.id > 0
+}
+
+function openContextMenuPosition(e) {
+  const menuW = 180
+  const menuH = 100
+  const x = Math.min(e.clientX, window.innerWidth - menuW - 8)
+  const y = Math.min(e.clientY, window.innerHeight - menuH - 8)
+  return { x: Math.max(8, x), y: Math.max(8, y) }
+}
+
+function closeCtxMenu() {
+  ctxMenu.visible = false
+}
+
+function openChatContextMenu(e, chat) {
+  if (!canShare.value) {
+    ElMessage.info('当前账号暂无会话分享权限')
+    return
+  }
+  const pos = openContextMenuPosition(e)
+  Object.assign(ctxMenu, { visible: true, x: pos.x, y: pos.y, type: 'chat', chat, msg: null })
+}
+
+function openMessageContextMenu(e, msg) {
+  if (!canShare.value) {
+    ElMessage.info('当前账号暂无会话分享权限')
+    return
+  }
+  if (!isShareableMessage(msg)) return
+  const pos = openContextMenuPosition(e)
+  Object.assign(ctxMenu, { visible: true, x: pos.x, y: pos.y, type: 'message', chat: null, msg })
+}
+
+function ctxShareChat() {
+  const chat = ctxMenu.chat
+  closeCtxMenu()
+  if (!chat) return
+  shareTarget.chatId = chat.id
+  shareTarget.chatTitle = chat.title || '新对话'
+  shareTarget.scope = 'session'
+  shareTarget.messageIds = []
+  shareDialogVisible.value = true
+}
+
+function openMessageShare(msg) {
+  if (!currentChatId.value) return
+  const chat = chats.value.find(c => c.id === currentChatId.value)
+  shareTarget.chatId = currentChatId.value
+  shareTarget.chatTitle = chat?.title || '会话'
+  shareTarget.scope = 'messages'
+  shareTarget.messageIds = [msg.id]
+  shareDialogVisible.value = true
+}
+
+function ctxShareMessage() {
+  const msg = ctxMenu.msg
+  closeCtxMenu()
+  if (msg) openMessageShare(msg)
+}
+
+function ctxMultiSelect() {
+  const msg = ctxMenu.msg
+  closeCtxMenu()
+  multiSelectMode.value = true
+  selectedMessageIds.value = msg && isShareableMessage(msg) ? [msg.id] : []
+}
+
+function toggleMessageSelect(id) {
+  const idx = selectedMessageIds.value.indexOf(id)
+  if (idx >= 0) selectedMessageIds.value.splice(idx, 1)
+  else selectedMessageIds.value.push(id)
+}
+
+function selectAllMessages() {
+  selectedMessageIds.value = messages.value.filter(isShareableMessage).map(m => m.id)
+}
+
+function exitMultiSelect() {
+  multiSelectMode.value = false
+  selectedMessageIds.value = []
+}
+
+function shareSelectedMessages() {
+  if (!currentChatId.value || !selectedMessageIds.value.length) return
+  const chat = chats.value.find(c => c.id === currentChatId.value)
+  shareTarget.chatId = currentChatId.value
+  shareTarget.chatTitle = chat?.title || '会话'
+  shareTarget.scope = 'messages'
+  shareTarget.messageIds = [...selectedMessageIds.value]
+  shareDialogVisible.value = true
+}
+
+function onShareSent() {
+  if (multiSelectMode.value) exitMultiSelect()
+}
+
+async function loadSharePermission() {
+  try {
+    const res = await api.im.settings()
+    canShare.value = Boolean(res.data?.can_share)
+  } catch {
+    canShare.value = false
+  }
+}
 const chatSidebarCollapsed = ref(localStorage.getItem('ai_chat_sidebar_collapsed') === 'true')
 
 function toggleChatSidebar() {
@@ -5434,11 +5621,16 @@ function handleMentionKeydown(e) {
   return false
 }
 
-onMounted(() => {
-  fetchChats()
+onMounted(async () => {
+  loadSharePermission()
+  await fetchChats()
   fetchActiveModels()
   fetchAgents()
   fetchUploadFormats()
+  const queryChatId = Number(route.query.chat)
+  if (queryChatId && !Number.isNaN(queryChatId)) {
+    selectChat(queryChatId)
+  }
 })
 
 // 页面被keep-alive缓存，从系统配置等其他页面切回时自动刷新模型配置
@@ -8296,5 +8488,71 @@ onActivated(() => {
   color: #909399;
   font-size: 12px;
   margin-left: 2px;
+}
+
+/* 会话分享与消息多选 */
+.share-select-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  background: #f0f9eb;
+  border-bottom: 1px solid #e1f3d8;
+  flex-shrink: 0;
+}
+
+.share-select-count {
+  font-size: 13px;
+  color: #67c23a;
+  font-weight: 500;
+  margin-right: auto;
+}
+
+.message.multi-selectable {
+  cursor: pointer;
+  border-radius: 8px;
+}
+.message.multi-selectable:hover {
+  background: rgba(103, 194, 58, 0.05);
+}
+.message.multi-selected {
+  background: rgba(103, 194, 58, 0.1);
+}
+.msg-select-checkbox {
+  margin-right: 8px;
+  flex-shrink: 0;
+}
+.share-ctx-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 3998;
+}
+.share-ctx-menu {
+  position: fixed;
+  z-index: 3999;
+  min-width: 150px;
+  background: #fff;
+  border: 1px solid #e4e7ed;
+  border-radius: 8px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
+  padding: 4px;
+}
+.share-ctx-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 12px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  font-size: 13px;
+  color: #303133;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.share-ctx-item:hover {
+  background: #f0f9eb;
+  color: #67c23a;
 }
 </style>

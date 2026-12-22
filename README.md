@@ -23,7 +23,7 @@
 
 <!-- 徽章 -->
 <p>
-  <img src="https://img.shields.io/badge/version-2.7.20-blue?style=flat-square" alt="version" />
+  <img src="https://img.shields.io/badge/version-2.8.0-blue?style=flat-square" alt="version" />
   <img src="https://img.shields.io/badge/python-3.10+-yellow?style=flat-square&logo=python&logoColor=white" alt="python" />
   <img src="https://img.shields.io/badge/vue-3-green?style=flat-square&logo=vuedotjs&logoColor=white" alt="vue" />
   <img src="https://img.shields.io/badge/flask-black?style=flat-square&logo=flask&logoColor=white" alt="flask" />
@@ -263,6 +263,37 @@ OpenAI · Anthropic · Google · Azure · DeepSeek · Moonshot · Zhipu · 百�
 | **排队编辑** | 排队中消息支持行内编辑 |
 | **后续操作建议** | 监督者复核通过后，输入框下方以置灰胶囊展示 2-4 条后续操作建议，点击直接发起下一轮对话 |
 
+### 🔗 会话分享与内部 IM
+
+<details>
+<summary><strong>AI 对话分享</strong> — 整会话/选中消息生成只读快照，支持内部投递、外部链接、图片与广场</summary>
+
+- **分享入口**：AI 对话页会话列表项右键「分享整个会话」；消息区右键「分享此消息 / 多选消息」；消息操作区分享按钮直接分享单条消息
+- **快照与脱敏**：快照包含文本/思考/工具卡（受选项控制），默认**自动脱敏**敏感信息（手机号、邮箱、身份证、银行卡、密钥等）并生成敏感命中提示；**默认隐藏工具卡与思考过程**，由分享弹窗开关自行勾选
+- **数据裁剪**：最多 500 段、20 万字，超出提示截断；分享快照保存为只读副本，不受原会话后续变更影响
+- **分享弹窗**：内部投递（多选同事/群聊，一次最多可配置）、图片导出、外部临时链接、投稿会话广场；支持 AI 摘要、撤销分享、投递结果反馈
+- **图片导出**：前端离屏渲染 + 前端水印（含分享人、溯源码、时间）+ 切片分页；导出前二次确认；每次导出写入 `chat_share_image_logs` 审计（溯源码 `S-YYYYMMDD-XXXX`、页数、脱敏标记、IP）；支持剪贴板复制与下载，内网 HTTP 非安全上下文降级为预览 + 下载/右键复制
+- **权限**：`chat_share` 按钮控制分享入口；`chat_image_export` 按钮控制图片导出，普通用户需由管理员在角色管理中授权；管理员角色默认拥有全部按钮权限
+- **外部临时分享**：可设置访问密码、有效期、最大查看次数；独立只读页面 `/share/:token`；记录访问日志（查看、密码错误等）并校验过期/次数
+- **会话广场**：分享者可填写标题/简介并投稿，管理员在「分享管理 → 广场审核」通过或驳回（附理由）；广场支持搜索、分页、浏览/转存计数
+- **分享管理**：管理员查看全部分享记录（含来源会话、分享人、投递数、图片导出数、外链状态），详情内查看敏感命中样本、图片导出日志与外部访问日志；图片导出审计支持独立分页查询
+
+</details>
+
+<details>
+<summary><strong>内部社交 IM</strong> — 企业通讯录私聊/群聊、消息转发、@AI 与实时提醒</summary>
+
+- **通讯录**：企业内拥有 IM 菜单权限的活跃用户全员可选，支持搜索、在线状态、星标/常用（双向好友流程暂未启用）
+- **会话**：私聊、群聊（建群/加成员/移成员/退群）、置顶、免打扰、未读数、消息撤回（时限内）
+- **消息类型**：文本、分享卡片、合并转发卡片、@AI 机器人（可对分享卡片生成 AI 摘要）、系统消息
+- **分享转发**：类微信消息转发，可多选同事各发一条私聊卡片或发到群聊；IM 内消息支持多选转发与合并转发查看
+- **消息搜索**：会话内/全局消息搜索并跳转到对应会话
+- **实时通道**：优先使用 SSE 长连接推送新消息，失败自动降级轮询（3s）并定时重连；页面隐藏时暂停轮询，标题显示未读总数
+- **移动端适配**：窄屏下会话列表/消息窗口/通讯录切换展示
+- **权限与开关**：菜单 `im` 控制 IM 入口与通讯录；系统配置「协作分享」可开关 IM、分享、图片导出、外链、广场、@AI 机器人及单次最大接收对象数
+
+</details>
+
 ---
 
 ## 💰 代付流程编排
@@ -414,6 +445,8 @@ smart_match:
 | 角色 | `/api/roles/*` | 角色 CRUD、权限分配 |
 | 日志 | `/api/logs/*` | 登录日志、操作日志查询与清空 |
 | AI | `/api/ai/*` | AI 模型、技能、对话 |
+| 会话分享 | `/api/ai/chats/<id>/share*`、`/api/shares/*`、`/api/plaza`、`/api/public/share/*` | 快照预览/创建/摘要/撤销/转存、图片导出审计、外链、广场、管理员审核 |
+| 内部 IM | `/api/im/*` | 通讯录、私聊/群聊、消息/转发/撤回/搜索、轮询与 SSE 实时通道 |
 | Agent | `/api/agents/*` | AI Agent 管理 |
 | 开放 API | `/api/open-api/*` | OpenAI 兼容端点 |
 | 代付流程 | `/api/pay-flow/*` | 流程模板、执行记录 |
@@ -492,6 +525,7 @@ WHERE merchant_id = :value
 
 | 日期 | 版本 | 内容 |
 |------|------|------|
+| 2026-12-22 | v2.8.0 | **会话分享与内部社交 IM（P1~P3 全量体验版）**：① **数据模型** 新增 `im_conversations / im_conversation_members / im_messages / im_presence / im_star_contacts` 与 `chat_shares / chat_share_deliveries / chat_share_image_logs / chat_share_external_logs`；快照与消息 payload 使用 MEDIUMTEXT（启动幂等迁移）；② **会话分享** AI 对话会话列表右键分享整会话、消息区右键单条/多选分享、消息操作区快捷分享；后端生成只读快照（默认自动脱敏敏感信息、默认隐藏工具卡与思考过程、弹窗开关由分享者勾选），限制 500 段/20 万字并支持 AI 摘要、撤销、浏览/转存统计；③ **内部 IM** 企业通讯录全员可选 + 星标/常用（不含双向好友流程），私聊/群聊（建群、成员管理）、置顶、免打扰、未读、消息撤回、文本/分享卡片/合并转发卡片/@AI 机器人/系统消息、IM 内多选转发与合并转发查看、消息搜索、转存为我的会话、移动端适配与通知提醒；④ **图片导出** 前端离屏渲染 + 前端水印（分享人、溯源码、时间）+ 切片分页，导出二次确认，写入图片导出审计并生成溯源码 `S-YYYYMMDD-XXXX`，支持剪贴板复制/下载（HTTP 非安全上下文降级预览+下载）；普通用户图片导出需管理员授予按钮权限 `chat_image_export`；⑤ **P3 实时与外部** SSE 实时通道优先（Gunicorn 改 gthread worker）并保留轮询兜底与自动重连；外部临时分享链接支持密码/有效期/最大查看次数与访问日志，独立只读页 `/share/:token`；会话广场支持投稿、管理员审核（通过/驳回理由）、搜索分页；追加「分享管理」页面查看分享记录详情、敏感命中、图片审计与外部访问日志；⑥ **配置与权限** 新增菜单 `im / plaza / share_admin`、按钮 `chat_share / chat_image_export`，系统配置新增「协作分享」开关（IM、分享、图片导出、外链、广场、@AI 机器人、最大接收对象数）。后端冒烟用例（分享/IM/权限/外链/广场/审计）与前端 `vite build` 通过 |
 | 2026-12-18 | v2.7.20 | 系统任务**批量执行支持断点续跑**：① **模型** `system_task_batches` 新增 `checkpoint_file`（String(500)），记录该批次断点文件路径；② **逐行断点** 每行处理完先把该行的输入列、结果列、执行状态与错误信息整理为输出行并追加写入 JSONL 断点文件（flush + fsync），再更新 `processed_rows/success_count/failure_count/progress` 并提交，异常中断后可精确恢复已完成行；③ **断点恢复** 新增 `_load_checkpoint`：读取前 `processed_rows` 行重建输出行、结果列顺序与成功/失败计数，自动截断异常遗留的未提交尾行，断点文件缺失/损坏/不完整时拒绝续跑；新执行自动清理旧断点，全部完成后统一写结果 Excel 并清理断点文件；④ **续跑接口** 新增 `POST /api/system-tasks/batch/<batch_id>/resume`：校验权限/参数文件/断点文件，拒绝已完成与真正运行中的批次，将批次置为 pending 后异步从断点继续；列表与详情返回 `can_resume`；列表/详情/删除相关接口补齐断点信息与断点文件清理；⑤ **卡片/列表** 列表与详情显示「续跑 / 从第 N 行续跑」按钮（带确认提示与进度流重连）；⑥ **中断定位** 失败时保留当前进度并在错误信息前标注「第 N 行处理中断」，不再把进度强行置为 100%；新增进程内 `_running_batches` 集合识别进程重启后遗留的“假运行中”批次并允许续跑，同时阻止真实运行中批次被重复启动；⑦ 失败/跳过行的状态与原因原样保留在最终结果，续跑从 `processed_rows + 1` 行继续，已完成行不重跑。后端 `py_compile`、前端 `vite build` 通过；断点加载/截断遗留尾行/不完整与缺失报错用例通过 |
 | 2026-12-18 | v2.7.19 | 系统任务依赖 API 参数来源支持**继续执行条件与跳过**，并明确**依赖任务参数传递**：① **模型** `system_tasks` 新增 `param_source_condition`（TEXT，自动迁移加列），`to_dict()` 输出；② **条件判断** 新增 `backend/app/utils/response_condition.py`（与工作流条件同语法，手写解析不使用 eval）：支持响应字段点路径（`code`、`data.status`、`data.list.0.id`）与 `{{data.status}}`、比较符 `> >= == != < <= contains`、逻辑 `and/or`（`&&/||`）、字面量与真值判断；上下文为来源 API 的原始 JSON 响应并附加 `status_code`；条件不满足时当前任务不发请求，`_execute_api` / `execute_api_sync` 将其执行记录标记为 `skipped`，写入 `result_data.skip_reason` 与 `error_message`，日志记录表达式及引用字段当前值（如 `data.status=FAILED`），来源任务自身被跳过时链式传递原因；③ **参数传递** 新增 `_build_api_source_input_params`：来源任务只接收其 `params_config` 声明的参数及请求模板/参数来源 SQL 中 `{{param}}`、`:param` 引用的参数，同名从当前任务执行参数取值传递，避免把无关参数发送给来源 API；④ **状态贯通** SSE 终态包含 `skipped`；工作流等待系统任务、工单批量执行、任务面板终态均识别 `skipped`；AI 同步执行结果返回 `skipped` 与 `skip_reason`；批量执行结果行「执行状态」对跳过行写「跳过」并附原因；前端执行列表/详情/进度弹窗新增「已跳过」标签、跳过原因提示与悬停原因，任务徽标/通知中心状态映射补充；⑤ **配置与校验** 路由保存校验并持久化 `param_source_condition`（仅 API 来源保留，切回 SQL 自动清空），编辑页新增「继续执行条件」输入框与语法说明。后端 `py_compile`、前端 `vite build` 通过；条件表达式 27 组用例、依赖参数过滤、条件跳过原因、条件满足映射、跳过状态落库用例全部通过 |
 | 2026-12-18 | v2.7.18 | 系统任务**参数来源支持 API 任务响应**：① **模型** `system_tasks` 新增 `param_source_type`（`sql`/`api`）与 `param_source_api_task_id`（自引用外键），启动自动迁移加列；`to_dict()` 输出来源类型；② **执行链路** `_resolve_param_source` 按来源类型分流——SQL 分支保持原逻辑，新增 `_resolve_param_source_from_api`：先创建并执行来源 API 任务的执行记录（可传入当前任务参数，支持 SSH 跳板机/签名/占位符/枚举映射等既有能力），再从其原始 JSON 响应用点路径（如 `data.token`、`data.list.0.id`）提取字段映射到目标参数；未配置映射时自动合并响应第一层字段；来源失败或无结果时中止主任务；③ **循环保护** 执行时携带已访问任务 ID 链路，接口保存时同样校验来源任务为启用/API 类型且禁止自引用与循环引用；④ **公共逻辑** 抽取 `_extract_source_field`、`_stringify_source_value`、`_apply_source_mapping_item` 供 SQL/API 两种来源共用（枚举映射、默认值、dict/list 转 JSON、bool 转 true/false、None 转空串）；⑤ **路由** 新增 `_resolve_param_source_payload` 统一校验 create/update，列表与详情返回 `param_source_api_task_name`；⑥ **前端** 参数来源区新增「SQL脚本 / API任务响应」类型切换与 API 任务下拉（排除当前编辑任务自身），映射输入提示与文案随类型切换，列表标签区分「脚本获取 / API获取」，执行对话框提示同步区分。后端 `py_compile`、前端 `vite build` 通过；字段提取/映射/自动合并/循环检测/失败传播/路由分流用例全部通过 |

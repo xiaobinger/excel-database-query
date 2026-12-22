@@ -1,0 +1,679 @@
+"""内部 IM 服务：会话、消息、轮询、通讯录、转发、@AI。"""
+from datetime import datetime, timedelta
+import json
+import threading
+import uuid
+
+from flask import current_app
+from sqlalchemy import or_, func
+
+from app import db
+from app.models.im import (
+    ImConversation, ImConversationMember, ImMessage, ImPresence, ImStarContact,
+)
+from app.models.user import User
+from app.utils.helpers import beijing_isoformat
+from app.services.chat_share_service import user_has_menu_permission, get_system_flag
+
+ONLINE_THRESHOLD_SECONDS = 40
+RECALL_WINDOW_SECONDS = 120
+
+
+def _display_name(user):
+    if not user:
+        return '未知用户'
+    return user.display_name or user.username or f'用户{user.id}'
+
+
+def _serialize_user_brief(user, online_map=None, star_ids=None):
+    if not user:
+        return None
+    online = False
+    if online_map is not None:
+        online = online_map.get(user.id, False)
+    return {
+        'id': user.id,
+        'username': user.username,
+        'display_name': _display_name(user),
+        'avatar': user.avatar or '',
+        'role_name': user.role.name if user.role else '',
+        'online': online,
+        'starred': bool(star_ids and user.id in star_ids),
+    }
+
+
+class ImService:
+    # ------------------------------------------------------------------
+    # 会话
+    # ------------------------------------------------------------------
+    @staticmethod
+    def get_or_create_private(user_a, user_b):
+        if user_a == user_b:
+            raise ValueError('不能与自己创建会话')
+        low, high = sorted([int(user_a), int(user_b)])
+        pair_key = f'private:{low}:{high}'
+        conv = ImConversation.query.filter_by(pair_key=pair_key).first()
+        if conv:
+            return conv
+        conv = ImConversation(type='private', pair_key=pair_key, last_message_at=datetime.utcnow())
+        db.session.add(conv)
+        db.session.flush()
+        for uid in (low, high):
+            db.session.add(ImConversationMember(conversation_id=conv.id, user_id=uid, role='member'))
+        db.session.commit()
+        return conv
+
+    @staticmethod
+    def create_group(owner_id, name, member_ids):
+        member_ids = [int(m) for m in (member_ids or []) if str(m).isdigit()]
+        member_ids = [m for m in dict.fromkeys(member_ids) if m != int(owner_id)]
+        if not member_ids:
+            raise ValueError('请至少选择一个群成员')
+        name = (name or '').strip()
+        if not name:
+            raise ValueError('请填写群聊名称')
+        conv = ImConversation(
+            type='group', name=name[:120], owner_id=int(owner_id),
+            pair_key=None, last_message_at=datetime.utcnow(),
+        )
+        db.session.add(conv)
+        db.session.flush()
+        db.session.add(ImConversationMember(
+            conversation_id=conv.id, user_id=int(owner_id), role='owner'
+        ))
+        for uid in member_ids:
+            user = User.query.filter_by(id=uid, is_active=True).first()
+            if user and user_has_menu_permission(user, 'im'):
+                db.session.add(ImConversationMember(
+                    conversation_id=conv.id, user_id=uid, role='member'
+                ))
+        sys_msg = ImMessage(
+            conversation_id=conv.id,
+            sender_id=None,
+            sender_name='系统',
+            msg_type='system',
+            content=f'{_display_name(User.query.get(owner_id))} 创建了群聊',
+        )
+        db.session.add(sys_msg)
+        db.session.flush()
+        conv.last_message_id = sys_msg.id
+        db.session.commit()
+        return conv
+
+    @staticmethod
+    def get_conversation_for_user(conv_id, user_id):
+        member = ImConversationMember.query.filter_by(
+            conversation_id=conv_id, user_id=user_id
+        ).first()
+        if not member:
+            return None
+        return ImConversation.query.get(conv_id)
+
+    @staticmethod
+    def member_ids(conv_id):
+        rows = ImConversationMember.query.filter_by(conversation_id=conv_id).all()
+        return [r.user_id for r in rows]
+
+    @staticmethod
+    def _presence_online_map(user_ids):
+        if not user_ids:
+            return {}
+        threshold = datetime.utcnow() - timedelta(seconds=ONLINE_THRESHOLD_SECONDS)
+        rows = ImPresence.query.filter(
+            ImPresence.user_id.in_(user_ids), ImPresence.last_seen_at >= threshold
+        ).all()
+        return {row.user_id: True for row in rows}
+
+    @staticmethod
+    def _preview_message(msg):
+        if not msg:
+            return None
+        if msg.is_recalled:
+            return {
+                'id': msg.id, 'msg_type': 'recalled', 'content': '消息已撤回',
+                'sender_id': msg.sender_id, 'sender_name': msg.sender_name,
+                'created_at': beijing_isoformat(msg.created_at),
+            }
+        content = msg.content or ''
+        if msg.msg_type == 'share':
+            payload = msg.get_payload()
+            content = '[分享] ' + (payload.get('title') or 'AI 对话')
+        elif msg.msg_type == 'forward_bundle':
+            content = '[合并转发的聊天记录]'
+        elif msg.msg_type == 'ai':
+            content = content[:60]
+        return {
+            'id': msg.id,
+            'msg_type': msg.msg_type,
+            'content': content[:120],
+            'sender_id': msg.sender_id,
+            'sender_name': msg.sender_name or '',
+            'created_at': beijing_isoformat(msg.created_at),
+        }
+
+    @staticmethod
+    def serialize_conversation(conv, viewer, online_map=None, star_ids=None):
+        member = ImConversationMember.query.filter_by(
+            conversation_id=conv.id, user_id=viewer.id
+        ).first()
+        if not member:
+            return None
+        members = ImConversationMember.query.filter_by(conversation_id=conv.id).all()
+        member_user_ids = [m.user_id for m in members]
+        peer = None
+        if conv.type == 'private':
+            peer_ids = [uid for uid in member_user_ids if uid != viewer.id]
+            peer_user = User.query.get(peer_ids[0]) if peer_ids else None
+            peer = _serialize_user_brief(peer_user, online_map, star_ids)
+        unread = ImMessage.query.filter(
+            ImMessage.conversation_id == conv.id,
+            ImMessage.id > (member.last_read_message_id or 0),
+            or_(ImMessage.sender_id != viewer.id, ImMessage.sender_id.is_(None)),
+            ImMessage.msg_type != 'system',
+        ).count()
+        last_message = None
+        if conv.last_message_id:
+            last_message = ImMessage.query.get(conv.last_message_id)
+        return {
+            'id': conv.id,
+            'type': conv.type,
+            'name': conv.name or '',
+            'owner_id': conv.owner_id,
+            'title': (conv.name if conv.type == 'group' else (peer['display_name'] if peer else '未知用户')),
+            'peer': peer,
+            'member_count': len(members),
+            'members': [
+                {'id': m.user_id, 'role': m.role}
+                for m in members
+            ] if conv.type == 'group' else [],
+            'last_message': ImService._preview_message(last_message),
+            'last_message_at': beijing_isoformat(conv.last_message_at),
+            'unread_count': unread,
+            'is_pinned': bool(member.is_pinned),
+            'is_muted': bool(member.is_muted),
+            'my_role': member.role,
+        }
+
+    @staticmethod
+    def list_conversations(user_id, with_details=True):
+        members = ImConversationMember.query.filter_by(user_id=user_id).all()
+        if not members:
+            return []
+        member_map = {m.conversation_id: m for m in members}
+        convs = ImConversation.query.filter(
+            ImConversation.id.in_(list(member_map.keys()))
+        ).all()
+        sorted_convs = sorted(
+            convs,
+            key=lambda c: (bool(member_map[c.id].is_pinned), c.last_message_at or datetime.min),
+            reverse=True,
+        )
+        if not with_details:
+            return sorted_convs
+        all_user_ids = set()
+        for c in convs:
+            member_ids = [m.user_id for m in ImConversationMember.query.filter_by(conversation_id=c.id).all()]
+            all_user_ids.update(member_ids)
+        online_map = ImService._presence_online_map(all_user_ids)
+        star_ids = {
+            s.contact_id for s in ImStarContact.query.filter_by(user_id=user_id).all()
+        }
+        result = []
+        for conv in sorted_convs:
+            data = ImService.serialize_conversation(conv, User.query.get(user_id), online_map, star_ids)
+            if data:
+                result.append(data)
+        return result
+
+    # ------------------------------------------------------------------
+    # 消息
+    # ------------------------------------------------------------------
+    @staticmethod
+    def create_message(conv, sender_id, sender_name, msg_type, content, payload=None,
+                       client_uuid=None, commit=True):
+        if not isinstance(conv, ImConversation):
+            conv = ImConversation.query.get(conv)
+        if not conv:
+            raise ValueError('会话不存在')
+        if client_uuid:
+            existing = ImMessage.query.filter_by(
+                conversation_id=conv.id, sender_id=sender_id, client_uuid=client_uuid
+            ).first()
+            if existing:
+                return existing
+        msg = ImMessage(
+            conversation_id=conv.id,
+            sender_id=sender_id,
+            sender_name=(sender_name or '')[:120],
+            msg_type=msg_type or 'text',
+            content=content or '',
+            client_uuid=client_uuid,
+        )
+        if payload:
+            msg.set_payload(payload)
+        db.session.add(msg)
+        db.session.flush()
+        conv.last_message_id = msg.id
+        conv.last_message_at = msg.created_at or datetime.utcnow()
+        if sender_id:
+            sender_member = ImConversationMember.query.filter_by(
+                conversation_id=conv.id, user_id=sender_id
+            ).first()
+            if sender_member:
+                sender_member.last_read_message_id = max(
+                    sender_member.last_read_message_id or 0, msg.id
+                )
+        if commit:
+            db.session.commit()
+        return msg
+
+    @staticmethod
+    def mark_read(conv_id, user_id, last_message_id):
+        member = ImConversationMember.query.filter_by(
+            conversation_id=conv_id, user_id=user_id
+        ).first()
+        if not member:
+            raise ValueError('无权访问该会话')
+        latest_id = db.session.query(func.max(ImMessage.id)).filter(
+            ImMessage.conversation_id == conv_id
+        ).scalar() or 0
+        try:
+            target = int(last_message_id or 0)
+        except (TypeError, ValueError):
+            target = 0
+        target = min(max(target, 0), latest_id)
+        member.last_read_message_id = max(member.last_read_message_id or 0, target)
+        db.session.commit()
+        return member.last_read_message_id
+
+    @staticmethod
+    def recall_message(message_id, user):
+        msg = ImMessage.query.get(message_id)
+        if not msg:
+            raise ValueError('消息不存在')
+        member = ImConversationMember.query.filter_by(
+            conversation_id=msg.conversation_id, user_id=user.id
+        ).first()
+        if not member:
+            raise PermissionError('无权操作该消息')
+        if msg.sender_id != user.id and not user.is_admin():
+            raise PermissionError('只能撤回自己发送的消息')
+        if msg.is_recalled:
+            return msg
+        if not user.is_admin() and msg.created_at:
+            if datetime.utcnow() - msg.created_at > timedelta(seconds=RECALL_WINDOW_SECONDS):
+                raise ValueError('超过 2 分钟的消息无法撤回')
+        msg.is_recalled = True
+        msg.recalled_at = datetime.utcnow()
+        msg.payload = None
+        db.session.commit()
+        return msg
+
+    @staticmethod
+    def update_presence(user_id, active_conversation_id=None):
+        presence = ImPresence.query.get(user_id)
+        now = datetime.utcnow()
+        if not presence:
+            presence = ImPresence(user_id=user_id, last_seen_at=now,
+                                  active_conversation_id=active_conversation_id or 0)
+            db.session.add(presence)
+        else:
+            presence.last_seen_at = now
+            if active_conversation_id is not None:
+                presence.active_conversation_id = int(active_conversation_id or 0)
+        db.session.commit()
+
+    @staticmethod
+    def poll(user_id, after_message_id=0, active_conversation_id=None, init=False):
+        ImService.update_presence(user_id, active_conversation_id)
+        member_rows = ImConversationMember.query.filter_by(user_id=user_id).all()
+        conv_ids = [m.conversation_id for m in member_rows]
+
+        latest_id = 0
+        if conv_ids:
+            latest_id = db.session.query(func.max(ImMessage.id)).filter(
+                ImMessage.conversation_id.in_(conv_ids)
+            ).scalar() or 0
+
+        try:
+            after_id = int(after_message_id or 0)
+        except (TypeError, ValueError):
+            after_id = 0
+
+        messages = []
+        has_more = False
+        if conv_ids and not init:
+            query = ImMessage.query.filter(
+                ImMessage.conversation_id.in_(conv_ids),
+                ImMessage.id > after_id,
+            ).order_by(ImMessage.id.asc())
+            rows = query.limit(201).all()
+            has_more = len(rows) > 200
+            rows = rows[:200]
+            messages = [m.to_dict(viewer_id=user_id) for m in rows]
+            if rows:
+                latest_id = max(latest_id, rows[-1].id)
+
+        conversations = ImService.list_conversations(user_id)
+        unread_total = sum(c['unread_count'] for c in conversations)
+        cursor = max(after_id, latest_id) if (init or messages or has_more) else latest_id
+        return {
+            'cursor': cursor,
+            'has_more': has_more,
+            'messages': messages,
+            'conversations': conversations,
+            'unread_total': unread_total,
+            'server_time': beijing_isoformat(datetime.utcnow()),
+        }
+
+    # ------------------------------------------------------------------
+    # 通讯录
+    # ------------------------------------------------------------------
+    @staticmethod
+    def contacts(user, q=''):
+        query = User.query.filter(User.is_active == True)  # noqa: E712
+        if q:
+            like = f'%{q.strip()}%'
+            query = query.filter(or_(User.display_name.ilike(like), User.username.ilike(like)))
+        users = query.order_by(User.id.asc()).limit(300).all()
+        users = [
+            u for u in users
+            if u.id != user.id and (u.is_admin() or user_has_menu_permission(u, 'im'))
+        ]
+        online_map = ImService._presence_online_map([u.id for u in users])
+        star_ids = {s.contact_id for s in ImStarContact.query.filter_by(user_id=user.id).all()}
+        result = [_serialize_user_brief(u, online_map, star_ids) for u in users]
+        result.sort(key=lambda x: (not x['starred'], x['role_name'], x['display_name']))
+        return result
+
+    @staticmethod
+    def toggle_star(user_id, contact_id, starred=None):
+        existing = ImStarContact.query.filter_by(
+            user_id=user_id, contact_id=contact_id
+        ).first()
+        if existing:
+            if starred is True:
+                return True
+            db.session.delete(existing)
+            db.session.commit()
+            return False
+        contact = User.query.get(contact_id)
+        if not contact or contact.id == user_id:
+            raise ValueError('无效的联系人')
+        db.session.add(ImStarContact(user_id=user_id, contact_id=contact_id))
+        db.session.commit()
+        return True
+
+    # ------------------------------------------------------------------
+    # 搜索 / 转发
+    # ------------------------------------------------------------------
+    @staticmethod
+    def search_messages(user_id, q, limit=50):
+        q = (q or '').strip()
+        if not q:
+            return []
+        member_rows = ImConversationMember.query.filter_by(user_id=user_id).all()
+        conv_ids = [m.conversation_id for m in member_rows]
+        if not conv_ids:
+            return []
+        rows = ImMessage.query.filter(
+            ImMessage.conversation_id.in_(conv_ids),
+            ImMessage.is_recalled == False,  # noqa: E712
+            ImMessage.msg_type != 'system',
+            ImMessage.content.ilike(f'%{q}%'),
+        ).order_by(ImMessage.id.desc()).limit(limit).all()
+        conv_map = {
+            c.id: c for c in ImConversation.query.filter(
+                ImConversation.id.in_(list({r.conversation_id for r in rows}))
+            ).all()
+        }
+        result = []
+        for msg in rows:
+            conv = conv_map.get(msg.conversation_id)
+            conv_title = '会话'
+            if conv:
+                if conv.type == 'group':
+                    conv_title = conv.name or '群聊'
+                else:
+                    ids = ImService.member_ids(conv.id)
+                    peer_id = next((i for i in ids if i != user_id), None)
+                    conv_title = _display_name(User.query.get(peer_id)) if peer_id else '会话'
+            item = msg.to_dict(viewer_id=user_id)
+            item['conversation_title'] = conv_title
+            result.append(item)
+        return result
+
+    @staticmethod
+    def _sanitize_forward_payload(msg):
+        if msg.is_recalled:
+            return {'msg_type': 'recalled', 'content': '消息已撤回', 'payload': {}}
+        payload = msg.get_payload()
+        if msg.msg_type == 'share':
+            payload = {
+                'share_id': payload.get('share_id'),
+                'share_token': payload.get('share_token'),
+                'title': payload.get('title'),
+                'summary': payload.get('summary'),
+                'sharer_name': payload.get('sharer_name'),
+                'block_count': payload.get('block_count', 0),
+                'note': payload.get('note', ''),
+            }
+        elif msg.msg_type == 'forward_bundle':
+            payload = {
+                'title': payload.get('title', '合并转发的聊天记录'),
+                'count': payload.get('count', len(payload.get('messages', []))),
+                'messages': payload.get('messages', []),
+            }
+        else:
+            payload = {}
+        return {
+            'msg_type': msg.msg_type,
+            'content': msg.content or '',
+            'payload': payload,
+            'sender_name': msg.sender_name or '',
+            'created_at': beijing_isoformat(msg.created_at),
+        }
+
+    @staticmethod
+    def forward_messages(user, message_ids, recipient_ids=None, conversation_ids=None):
+        ids = [int(i) for i in (message_ids or []) if str(i).isdigit()]
+        if not ids:
+            raise ValueError('请选择要转发的消息')
+        source_rows = ImMessage.query.filter(ImMessage.id.in_(ids)).order_by(ImMessage.id.asc()).all()
+        source_rows = [m for m in source_rows if ImMessage.query.get(m.id)]
+        if not source_rows:
+            raise ValueError('消息不存在')
+        # 校验用户对这些消息所在会话的访问权限
+        for msg in source_rows:
+            if not ImConversationMember.query.filter_by(
+                conversation_id=msg.conversation_id, user_id=user.id
+            ).first():
+                raise PermissionError('无权转发该消息')
+
+        sender_name = _display_name(user)
+        targets = []  # (conv, dedupe_key)
+        if recipient_ids:
+            for rid in [int(r) for r in recipient_ids if str(r).isdigit()]:
+                if rid == user.id:
+                    continue
+                recipient = User.query.filter_by(id=rid, is_active=True).first()
+                if not recipient:
+                    continue
+                targets.append(ImService.get_or_create_private(user.id, rid))
+        if conversation_ids:
+            for cid in [int(c) for c in conversation_ids if str(c).isdigit()]:
+                conv = ImService.get_conversation_for_user(cid, user.id)
+                if conv:
+                    targets.append(conv)
+
+        seen = set()
+        results = []
+        for conv in targets:
+            if conv.id in seen:
+                continue
+            seen.add(conv.id)
+            if len(source_rows) == 1:
+                src = source_rows[0]
+                if src.msg_type == 'share':
+                    payload = src.get_payload()
+                    msg = ImService.create_message(
+                        conv, user.id, sender_name, 'share', src.content or '[分享] AI 对话', payload
+                    )
+                elif src.msg_type == 'forward_bundle':
+                    payload = src.get_payload()
+                    msg = ImService.create_message(
+                        conv, user.id, sender_name, 'forward_bundle',
+                        src.content or '[合并转发的聊天记录]', payload
+                    )
+                else:
+                    msg = ImService.create_message(
+                        conv, user.id, sender_name, 'text', src.content or '', None
+                    )
+            else:
+                bundle_messages = [ImService._sanitize_forward_payload(m) for m in source_rows]
+                payload = {
+                    'title': '合并转发的聊天记录',
+                    'count': len(bundle_messages),
+                    'messages': bundle_messages,
+                }
+                msg = ImService.create_message(
+                    conv, user.id, sender_name, 'forward_bundle',
+                    f'[合并转发] {len(bundle_messages)} 条消息', payload
+                )
+            results.append((conv.id, msg))
+        if not results:
+            raise ValueError('请选择转发对象')
+        return results
+
+    # ------------------------------------------------------------------
+    # 群管理
+    # ------------------------------------------------------------------
+    @staticmethod
+    def update_conversation(conv_id, user, data):
+        member = ImConversationMember.query.filter_by(
+            conversation_id=conv_id, user_id=user.id
+        ).first()
+        if not member:
+            raise PermissionError('无权访问该会话')
+        conv = ImConversation.query.get(conv_id)
+        if 'is_pinned' in data:
+            member.is_pinned = bool(data.get('is_pinned'))
+        if 'is_muted' in data:
+            member.is_muted = bool(data.get('is_muted'))
+        if conv and conv.type == 'group':
+            new_name = (data.get('name') or '').strip()
+            if new_name and (conv.owner_id == user.id or user.is_admin()):
+                conv.name = new_name[:120]
+        db.session.commit()
+        return conv
+
+    @staticmethod
+    def add_group_members(conv_id, user, user_ids):
+        conv = ImService.get_conversation_for_user(conv_id, user.id)
+        if not conv or conv.type != 'group':
+            raise ValueError('群聊不存在或无权访问')
+        if conv.owner_id != user.id and not user.is_admin():
+            raise PermissionError('只有群主可以添加成员')
+        existing = set(ImService.member_ids(conv_id))
+        added = []
+        for uid in [int(i) for i in (user_ids or []) if str(i).isdigit()]:
+            if uid in existing:
+                continue
+            target = User.query.filter_by(id=uid, is_active=True).first()
+            if not target or not (target.is_admin() or user_has_menu_permission(target, 'im')):
+                continue
+            db.session.add(ImConversationMember(conversation_id=conv_id, user_id=uid, role='member'))
+            added.append(target)
+        if added:
+            names = '、'.join(_display_name(u) for u in added)
+            ImService.create_message(
+                conv, None, '系统', 'system', f'{_display_name(user)} 邀请 {names} 加入了群聊'
+            )
+        else:
+            db.session.commit()
+        return added
+
+    @staticmethod
+    def remove_group_member(conv_id, user, target_id):
+        conv = ImService.get_conversation_for_user(conv_id, user.id)
+        if not conv or conv.type != 'group':
+            raise ValueError('群聊不存在或无权访问')
+        if conv.owner_id != user.id and not user.is_admin() and user.id != int(target_id):
+            raise PermissionError('无权移除成员')
+        if int(target_id) == conv.owner_id:
+            raise ValueError('群主不能被移除，请先转让群主')
+        member = ImConversationMember.query.filter_by(
+            conversation_id=conv_id, user_id=int(target_id)
+        ).first()
+        if member:
+            db.session.delete(member)
+            db.session.commit()
+            if int(target_id) != user.id:
+                ImService.create_message(
+                    conv, None, '系统', 'system',
+                    f'{_display_name(user)} 将 {_display_name(User.query.get(int(target_id)))} 移出了群聊'
+                )
+        return True
+
+    # ------------------------------------------------------------------
+    # @AI 机器人
+    # ------------------------------------------------------------------
+    @staticmethod
+    def maybe_trigger_ai_bot(conv_id, msg):
+        content = (msg.content or '').strip()
+        if msg.msg_type != 'text':
+            return False
+        if '@ai' not in content.lower():
+            return False
+        if not get_system_flag('im_ai_bot_enabled', True):
+            return False
+        app = current_app._get_current_object()
+        trigger_msg_id = msg.id
+        trigger_sender_name = msg.sender_name or ''
+
+        def _worker():
+            try:
+                with app.app_context():
+                    from app.services.ai_service import AiService
+                    conv = ImConversation.query.get(conv_id)
+                    if not conv:
+                        return
+                    rows = ImMessage.query.filter(
+                        ImMessage.conversation_id == conv_id,
+                        ImMessage.is_recalled == False,  # noqa: E712
+                        ImMessage.msg_type.in_(['text', 'ai']),
+                    ).order_by(ImMessage.id.desc()).limit(12).all()
+                    rows.reverse()
+                    lines = []
+                    for r in rows:
+                        if r.id == trigger_msg_id:
+                            continue
+                        speaker = r.sender_name or ('AI 助手' if r.msg_type == 'ai' else '成员')
+                        lines.append(f'{speaker}: {(r.content or "").strip()[:600]}')
+                    question = content
+                    prompt = (
+                        '你是企业内部 IM 中的 AI 助手，回答要简洁、准确，使用中文。\n'
+                        + ('以下是最近的聊天上下文：\n' + '\n'.join(lines)[:5000] + '\n\n' if lines else '')
+                        + f'用户提问：{question}'
+                    )
+                    result = AiService.chat_with_failover(
+                        [{'role': 'user', 'content': prompt}], use_tools=False
+                    )
+                    reply = result[0] if isinstance(result, (list, tuple)) else str(result)
+                    reply = (reply or '').strip()
+                    if not reply:
+                        return
+                    fresh_conv = ImConversation.query.get(conv_id)
+                    ImService.create_message(
+                        fresh_conv, None, 'AI 助手', 'ai', reply[:8000],
+                        {'trigger_message_id': trigger_msg_id, 'asked_by': trigger_sender_name},
+                    )
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    app.logger.warning('IM @AI 回复失败: %s', exc)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        return True

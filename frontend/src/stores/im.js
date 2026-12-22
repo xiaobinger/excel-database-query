@@ -1,0 +1,458 @@
+import { defineStore } from 'pinia'
+import { ref, computed } from 'vue'
+import { ElNotification } from 'element-plus'
+import api from '../api'
+import router from '../router'
+
+let pollTimer = null
+let reconnectTimer = null
+let eventSource = null
+let started = false
+let visibilityHandler = null
+
+export const useImStore = defineStore('im', () => {
+  const settings = ref({ im_enabled: true, can_use_im: false, max_recipients: 50 })
+  const initialized = ref(false)
+  const conversations = ref([])
+  const contacts = ref([])
+  const contactsLoaded = ref(false)
+  const activeId = ref(null)
+  const messagesMap = ref({})
+  const hasMoreMap = ref({})
+  const loadingMessages = ref(false)
+  const loadingOlder = ref(false)
+  const cursor = ref(0)
+  const unreadTotal = ref(0)
+  const connectedMode = ref('off') // 'sse' | 'poll' | 'off'
+  const sending = ref(false)
+
+  let baseTitle = ''
+  const notifiedMessageIds = new Set()
+
+  const activeConversation = computed(() =>
+    conversations.value.find(c => c.id === activeId.value) || null
+  )
+  const activeMessages = computed(() => messagesMap.value[activeId.value] || [])
+
+  function updateTitle() {
+    if (!baseTitle) baseTitle = document.title || 'AI 数据库查询平台'
+    document.title = unreadTotal.value > 0 ? `(${unreadTotal.value}) ${baseTitle}` : baseTitle
+  }
+
+  function setConversations(list) {
+    conversations.value = Array.isArray(list) ? list : []
+    unreadTotal.value = conversations.value.reduce((sum, c) => sum + (c.unread_count || 0), 0)
+    updateTitle()
+  }
+
+  async function refreshConversations() {
+    try {
+      const res = await api.im.conversations()
+      setConversations(res.data || [])
+    } catch {}
+  }
+
+  async function fetchSettings() {
+    try {
+      const res = await api.im.settings()
+      if (res.data) settings.value = { ...settings.value, ...res.data }
+    } catch {}
+    return settings.value
+  }
+
+  async function loadContacts() {
+    try {
+      const res = await api.im.contacts()
+      contacts.value = res.data || []
+      contactsLoaded.value = true
+    } catch {}
+    return contacts.value
+  }
+
+  async function toggleStar(contact) {
+    if (!contact) return
+    try {
+      const res = await api.im.starContact(contact.id, !contact.starred)
+      const starred = res.data?.starred ?? !contact.starred
+      contact.starred = starred
+      const inContacts = contacts.value.find(c => c.id === contact.id)
+      if (inContacts) inContacts.starred = starred
+      conversations.value.forEach(c => {
+        if (c.peer && c.peer.id === contact.id) c.peer.starred = starred
+      })
+    } catch {}
+  }
+
+  async function openPrivate(userId) {
+    const res = await api.im.openPrivate(userId)
+    const conv = res.data
+    if (conv) {
+      upsertConversation(conv)
+      await openConversation(conv.id, { force: true })
+    }
+    return conv
+  }
+
+  async function createGroup(name, memberIds) {
+    const res = await api.im.createGroup({ name, member_ids: memberIds })
+    const conv = res.data
+    if (conv) {
+      upsertConversation(conv)
+      await openConversation(conv.id, { force: true })
+    }
+    return conv
+  }
+
+  function upsertConversation(conv) {
+    if (!conv) return
+    const idx = conversations.value.findIndex(c => c.id === conv.id)
+    if (idx >= 0) conversations.value.splice(idx, 1, conv)
+    else conversations.value.unshift(conv)
+  }
+
+  async function updateConversation(convId, data) {
+    const res = await api.im.updateConversation(convId, data)
+    const conv = res.data
+    if (conv) upsertConversation(conv)
+    return conv
+  }
+
+  async function openConversation(convId, opts = {}) {
+    activeId.value = convId
+    if (!messagesMap.value[convId] || opts.force) {
+      await loadMessages(convId)
+    }
+    const list = messagesMap.value[convId] || []
+    const lastId = list.length ? list[list.length - 1].id : 0
+    await markRead(convId, lastId)
+  }
+
+  async function loadMessages(convId) {
+    loadingMessages.value = true
+    try {
+      const res = await api.im.getMessages(convId, { limit: 40 })
+      const data = res.data || {}
+      messagesMap.value = { ...messagesMap.value, [convId]: data.messages || [] }
+      hasMoreMap.value = { ...hasMoreMap.value, [convId]: !!data.has_more }
+      if (data.conversation) upsertConversation(data.conversation)
+    } catch {} finally {
+      loadingMessages.value = false
+    }
+  }
+
+  async function loadOlderMessages(convId) {
+    const list = messagesMap.value[convId] || []
+    if (!list.length || loadingOlder.value) return
+    loadingOlder.value = true
+    try {
+      const res = await api.im.getMessages(convId, { before_id: list[0].id, limit: 30 })
+      const data = res.data || {}
+      const older = data.messages || []
+      messagesMap.value = {
+        ...messagesMap.value,
+        [convId]: [...older, ...list],
+      }
+      hasMoreMap.value = { ...hasMoreMap.value, [convId]: !!data.has_more }
+    } catch {} finally {
+      loadingOlder.value = false
+    }
+  }
+
+  async function markRead(convId, lastMessageId) {
+    if (!convId) return
+    try {
+      await api.im.markRead(convId, lastMessageId || 0)
+    } catch {}
+    const conv = conversations.value.find(c => c.id === convId)
+    if (conv && conv.unread_count) {
+      conv.unread_count = 0
+      unreadTotal.value = conversations.value.reduce((sum, c) => sum + (c.unread_count || 0), 0)
+      updateTitle()
+    }
+  }
+
+  function appendMessage(convId, msg) {
+    if (!msg) return
+    const list = messagesMap.value[convId]
+    if (!list) return
+    if (list.some(m => m.id === msg.id)) return
+    messagesMap.value = { ...messagesMap.value, [convId]: [...list, msg] }
+  }
+
+  async function sendMessage(convId, payload) {
+    if (sending.value) return null
+    sending.value = true
+    try {
+      const res = await api.im.sendMessage(convId, payload)
+      const msg = res.data
+      appendMessage(convId, msg)
+      const conv = conversations.value.find(c => c.id === convId)
+      if (conv) {
+        conv.last_message = {
+          id: msg.id,
+          msg_type: msg.msg_type,
+          content: msg.msg_type === 'share' ? `[分享] ${msg.payload?.title || 'AI 对话'}`
+            : msg.msg_type === 'forward_bundle' ? '[合并转发的聊天记录]'
+              : (msg.content || '').slice(0, 120),
+          sender_id: msg.sender_id,
+          sender_name: msg.sender_name,
+          created_at: msg.created_at,
+        }
+        conv.last_message_at = msg.created_at
+        const idx = conversations.value.findIndex(c => c.id === convId)
+        if (idx > 0) {
+          const [item] = conversations.value.splice(idx, 1)
+          conversations.value.unshift(item)
+        }
+      }
+      return msg
+    } finally {
+      sending.value = false
+    }
+  }
+
+  async function recallMessage(messageId) {
+    const res = await api.im.recall(messageId)
+    const updated = res.data
+    if (updated) {
+      Object.keys(messagesMap.value).forEach(convId => {
+        const list = messagesMap.value[convId]
+        const idx = list.findIndex(m => m.id === messageId)
+        if (idx >= 0) {
+          const copy = [...list]
+          copy.splice(idx, 1, updated)
+          messagesMap.value = { ...messagesMap.value, [convId]: copy }
+        }
+      })
+      await refreshConversations()
+    }
+    return updated
+  }
+
+  async function forwardMessages(payload) {
+    const res = await api.im.forwardMessages(payload)
+    await refreshConversations()
+    return res.data || []
+  }
+
+  async function addMembers(convId, userIds) {
+    await api.im.addMembers(convId, userIds)
+    await refreshConversations()
+    const conv = conversations.value.find(c => c.id === convId)
+    if (conv) await openConversation(convId, { force: true })
+  }
+
+  async function removeMember(convId, userId) {
+    await api.im.removeMember(convId, userId)
+    await refreshConversations()
+  }
+
+  async function searchMessages(q) {
+    const res = await api.im.search(q)
+    return res.data || []
+  }
+
+  function handleIncomingMessages(messages, maybeNewConvs) {
+    if (Array.isArray(maybeNewConvs)) setConversations(maybeNewConvs)
+    if (!Array.isArray(messages) || !messages.length) return
+    messages.forEach(msg => {
+      const convId = msg.conversation_id
+      const conv = conversations.value.find(c => c.id === convId)
+      if (convId === activeId.value) {
+        appendMessage(convId, msg)
+        if (!document.hidden) markRead(convId, msg.id)
+      }
+      const isMine = msg.is_mine === true
+      if (isMine) return
+      if (convId === activeId.value && !document.hidden) return
+      if (notifiedMessageIds.has(msg.id)) return
+      notifiedMessageIds.add(msg.id)
+      const title = conv ? conv.title : (msg.sender_name || '新消息')
+      let preview = msg.content || ''
+      if (msg.msg_type === 'share') preview = `[分享] ${msg.payload?.title || 'AI 对话'}`
+      else if (msg.msg_type === 'forward_bundle') preview = '[合并转发的聊天记录]'
+      if (conv && conv.is_muted) return
+      ElNotification({
+        title: `内部消息 · ${title}`,
+        message: preview.slice(0, 120),
+        type: 'info',
+        duration: 4500,
+        onClick: () => {
+          if (convId) {
+            router.push({ path: '/im', query: { conv: convId } }).catch(() => {})
+          }
+        },
+      })
+    })
+  }
+
+  async function pollOnce() {
+    if (!settings.value.can_use_im) return
+    try {
+      const params = {
+        after_message_id: cursor.value,
+        active_conversation_id: activeId.value || undefined,
+      }
+      const res = await api.im.poll(params)
+      const data = res.data || {}
+      if (data.cursor) cursor.value = Math.max(cursor.value, data.cursor)
+      handleIncomingMessages(data.messages || [], data.conversations || [])
+    } catch {}
+  }
+
+  function stopRealtime() {
+    if (pollTimer) {
+      clearTimeout(pollTimer)
+      pollTimer = null
+    }
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer)
+      reconnectTimer = null
+    }
+    if (eventSource) {
+      try { eventSource.close() } catch {}
+      eventSource = null
+    }
+  }
+
+  function schedulePoll() {
+    if (pollTimer) clearTimeout(pollTimer)
+    const interval = document.hidden ? 15000 : 3000
+    pollTimer = setTimeout(async () => {
+      await pollOnce()
+      schedulePoll()
+    }, interval)
+  }
+
+  function startPollingFallback() {
+    if (connectedMode.value === 'off') return
+    connectedMode.value = 'poll'
+    if (eventSource) {
+      try { eventSource.close() } catch {}
+      eventSource = null
+    }
+    schedulePoll()
+  }
+
+  function startRealtime() {
+    stopRealtime()
+    if (typeof window.EventSource === 'undefined') {
+      connectedMode.value = 'poll'
+      schedulePoll()
+      return
+    }
+    connectedMode.value = 'sse'
+    try {
+      eventSource = new EventSource(api.im.streamUrl(cursor.value, activeId.value || undefined))
+      eventSource.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data || '{}')
+          if (payload.type === 'messages') {
+            if (payload.cursor) cursor.value = Math.max(cursor.value, payload.cursor)
+            handleIncomingMessages(payload.messages || [], payload.conversations || [])
+          }
+        } catch {}
+      }
+      eventSource.onerror = () => {
+        // 长连接失败/超时：降级为轮询兜底，稍后尝试重连 SSE
+        startPollingFallback()
+        if (reconnectTimer) clearTimeout(reconnectTimer)
+        reconnectTimer = setTimeout(() => {
+          if (settings.value.can_use_im && connectedMode.value !== 'off') {
+            startRealtime()
+          }
+        }, 60000)
+      }
+      eventSource.addEventListener('reconnect', () => {
+        // 服务端 55s 主动结束：立即以最新游标重连
+        if (settings.value.can_use_im && connectedMode.value === 'sse') {
+          startRealtime()
+        }
+      })
+    } catch {
+      startPollingFallback()
+    }
+  }
+
+  let startingPromise = null
+  let runSeq = 0
+
+  async function start() {
+    if (started) return
+    if (startingPromise) return startingPromise
+    startingPromise = (async () => {
+      const seq = ++runSeq
+      baseTitle = document.title || ''
+      const s = await fetchSettings()
+      if (seq !== runSeq) return
+      if (!s.im_enabled || !s.can_use_im) {
+        initialized.value = true
+        return
+      }
+      started = true
+      try {
+        const res = await api.im.poll({ init: 1, active_conversation_id: activeId.value || undefined })
+        if (seq !== runSeq) return
+        const data = res.data || {}
+        cursor.value = data.cursor || 0
+        setConversations(data.conversations || [])
+      } catch {}
+      if (seq !== runSeq) return
+      initialized.value = true
+      visibilityHandler = () => {
+        if (document.hidden) {
+          if (pollTimer) { clearTimeout(pollTimer); pollTimer = null }
+        } else if (connectedMode.value === 'poll' && !pollTimer) {
+          pollOnce().then(() => schedulePoll())
+        }
+        updateTitle()
+      }
+      document.addEventListener('visibilitychange', visibilityHandler)
+      startRealtime()
+    })()
+    try {
+      await startingPromise
+    } finally {
+      startingPromise = null
+    }
+  }
+
+  function stop() {
+    runSeq += 1
+    started = false
+    stopRealtime()
+    connectedMode.value = 'off'
+    if (visibilityHandler) {
+      document.removeEventListener('visibilitychange', visibilityHandler)
+      visibilityHandler = null
+    }
+    initialized.value = false
+    activeId.value = null
+    conversations.value = []
+    contacts.value = []
+    contactsLoaded.value = false
+    messagesMap.value = {}
+    hasMoreMap.value = {}
+    cursor.value = 0
+    unreadTotal.value = 0
+    updateTitle()
+  }
+
+  async function restart() {
+    stop()
+    initialized.value = false
+    await start()
+  }
+
+  return {
+    settings, initialized, conversations, contacts, contactsLoaded, activeId,
+    messagesMap, hasMoreMap, loadingMessages, loadingOlder, cursor, unreadTotal,
+    connectedMode, sending,
+    activeConversation, activeMessages,
+    fetchSettings, refreshConversations, loadContacts, toggleStar,
+    openPrivate, createGroup, upsertConversation, updateConversation,
+    openConversation, loadMessages, loadOlderMessages, markRead,
+    sendMessage, recallMessage, forwardMessages, addMembers, removeMember,
+    searchMessages, pollOnce, start, stop, restart,
+  }
+})

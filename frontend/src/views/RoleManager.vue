@@ -293,7 +293,10 @@ const menuPermLabels = {
   system_tasks: '系统任务',
   tickets: '工单管理',
   ticket_analytics: '工单统计',
-  system_map: '系统地图'
+  system_map: '系统地图',
+  im: '内部消息',
+  plaza: '会话广场',
+  share_admin: '分享管理'
 }
 
 const buttonPermLabels = {
@@ -338,7 +341,9 @@ const buttonPermLabels = {
   'ticket:create': '提交工单',
   'ticket:reassign': '重新指派/重新发起',
   'ticket:retry_ai': '重试AI处理',
-  'ticket:confirm_action': '确认/取消执行数据变更'
+  'ticket:confirm_action': '确认/取消执行数据变更',
+  chat_share: '会话分享',
+  chat_image_export: '会话图片导出'
 }
 
 const availableAgents = ref([])
@@ -371,7 +376,10 @@ const menuOptions = [
   { value: 'pay_flow', label: '代付流程编排' },
   { value: 'pay_flow_executions', label: '代付流程执行记录' },
   { value: 'ticket_analytics', label: '工单统计' },
-  { value: 'system_map', label: '系统地图' }
+  { value: 'system_map', label: '系统地图' },
+  { value: 'im', label: '内部消息' },
+  { value: 'plaza', label: '会话广场' },
+  { value: 'share_admin', label: '分享管理' }
 ]
 
 const buttonPermGroups = [
@@ -475,6 +483,13 @@ const buttonPermGroups = [
       { value: 'ticket:reassign', label: '重新指派/重新发起' },
       { value: 'ticket:retry_ai', label: '重试AI处理' },
       { value: 'ticket:confirm_action', label: '确认/取消执行数据变更' }
+    ]
+  },
+  {
+    label: '协作分享',
+    items: [
+      { value: 'chat_share', label: '会话分享' },
+      { value: 'chat_image_export', label: '会话图片导出' }
     ]
   }
 ]

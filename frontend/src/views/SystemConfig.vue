@@ -135,6 +135,44 @@
           </el-form>
         </el-tab-pane>
 
+        <el-tab-pane label="协作分享" name="share">
+          <el-form label-width="180px" style="max-width: 760px; margin-top: 16px">
+            <el-form-item label="启用内部消息 (IM)">
+              <el-switch v-model="shareForm.im_enabled" active-text="开启" inactive-text="关闭" />
+              <span class="share-config-tip">关闭后所有用户无法使用内部消息</span>
+            </el-form-item>
+            <el-form-item label="启用会话分享">
+              <el-switch v-model="shareForm.chat_share_enabled" active-text="开启" inactive-text="关闭" />
+              <span class="share-config-tip">关闭后 AI 对话页不可分享会话</span>
+            </el-form-item>
+            <el-form-item label="允许导出分享图片">
+              <el-switch v-model="shareForm.im_allow_image_export" active-text="开启" inactive-text="关闭" />
+              <span class="share-config-tip">全局开关，普通用户仍需角色按钮权限「会话图片导出」</span>
+            </el-form-item>
+            <el-form-item label="启用外部临时链接">
+              <el-switch v-model="shareForm.share_external_enabled" active-text="开启" inactive-text="关闭" />
+              <span class="share-config-tip">支持密码/有效期/最大查看次数的公开只读链接</span>
+            </el-form-item>
+            <el-form-item label="启用会话广场">
+              <el-switch v-model="shareForm.share_plaza_enabled" active-text="开启" inactive-text="关闭" />
+              <span class="share-config-tip">用户可投稿，经管理员审核后全员可见</span>
+            </el-form-item>
+            <el-form-item label="启用 IM @AI 机器人">
+              <el-switch v-model="shareForm.im_ai_bot_enabled" active-text="开启" inactive-text="关闭" />
+              <span class="share-config-tip">群聊/私聊中 @AI 可生成摘要并回答</span>
+            </el-form-item>
+            <el-form-item label="单次最大接收人数">
+              <el-input-number v-model="shareForm.im_max_recipients" :min="1" :max="200" />
+              <span class="share-config-tip">内部转发单次最多选择的同事/群聊数量</span>
+            </el-form-item>
+            <el-form-item>
+              <el-button type="primary" :loading="savingShare" @click="handleSaveShareConfig">
+                <i class="fas fa-save"></i> 保存配置
+              </el-button>
+            </el-form-item>
+          </el-form>
+        </el-tab-pane>
+
         <el-tab-pane label="个性插件" name="widget">
           <el-form label-width="150px" style="max-width: 760px; margin-top: 16px">
             <el-form-item label="支付圈新闻源">
@@ -890,6 +928,40 @@ function handleResetUpload() {
   ElMessage.info('已恢复默认格式，请点击保存生效')
 }
 
+// 协作分享配置
+const shareForm = reactive({
+  im_enabled: true,
+  chat_share_enabled: true,
+  im_allow_image_export: true,
+  share_external_enabled: true,
+  share_plaza_enabled: true,
+  im_ai_bot_enabled: true,
+  im_max_recipients: 50,
+})
+const savingShare = ref(false)
+
+function parseBoolConfig(value, fallback = true) {
+  if (value === true || value === 'true' || value === '1') return true
+  if (value === false || value === 'false' || value === '0') return false
+  if (value === undefined || value === null || value === '') return fallback
+  return String(value).toLowerCase() === 'true'
+}
+
+async function handleSaveShareConfig() {
+  savingShare.value = true
+  try {
+    const items = Object.entries(shareForm).map(([key, value]) => ({
+      key,
+      value: typeof value === 'boolean' ? String(value) : String(value),
+    }))
+    await api.system.updateConfig({ items })
+    ElMessage.success('协作分享配置保存成功')
+  } catch {
+  } finally {
+    savingShare.value = false
+  }
+}
+
 const savingWidgetSettings = ref(false)
 const DEFAULT_NEWS_SOURCE = 'https://www.mpaypass.com.cn/'
 const widgetSettingsForm = reactive({ news_sources: DEFAULT_NEWS_SOURCE })
@@ -946,6 +1018,14 @@ async function fetchConfig() {
       }
       if (key === 'ticket_attachment_allowed_extensions') {
         uploadForm.ticket = splitExtensions(value, DEFAULT_TICKET_ATTACHMENT_EXTS)
+      }
+      if (key && key in shareForm) {
+        if (typeof shareForm[key] === 'boolean') {
+          shareForm[key] = parseBoolConfig(value, true)
+        } else {
+          const num = parseInt(value)
+          if (!Number.isNaN(num)) shareForm[key] = num
+        }
       }
       if (key === 'widget_news_sources') {
         widgetSettingsForm.news_sources = value || DEFAULT_NEWS_SOURCE
