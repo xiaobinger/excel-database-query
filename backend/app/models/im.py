@@ -56,7 +56,7 @@ class ImMessage(db.Model):
     conversation_id = db.Column(db.Integer, db.ForeignKey('im_conversations.id'), nullable=False, index=True)
     sender_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True, comment='发送者ID，AI消息为NULL')
     sender_name = db.Column(db.String(120), default='', comment='发送者显示名快照')
-    msg_type = db.Column(db.String(30), default='text', nullable=False, comment='text/share/forward_bundle/ai/system')
+    msg_type = db.Column(db.String(30), default='text', nullable=False, comment='text/share/forward_bundle/file/voice/ai/system')
     content = db.Column(db.Text, default='')
     payload = db.Column(db.Text, comment='JSON载荷')
     client_uuid = db.Column(db.String(80), comment='客户端幂等ID')
@@ -75,7 +75,7 @@ class ImMessage(db.Model):
     def set_payload(self, payload):
         self.payload = json.dumps(payload, ensure_ascii=False) if payload else None
 
-    def to_dict(self, viewer_id=None):
+    def to_dict(self, viewer_id=None, sender_avatar=None):
         payload = self.get_payload()
         if self.is_recalled:
             payload = {}
@@ -84,6 +84,7 @@ class ImMessage(db.Model):
             'conversation_id': self.conversation_id,
             'sender_id': self.sender_id,
             'sender_name': self.sender_name or '',
+            'sender_avatar': sender_avatar or '',
             'msg_type': self.msg_type,
             'content': '' if self.is_recalled else (self.content or ''),
             'payload': payload,

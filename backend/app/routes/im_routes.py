@@ -1,8 +1,11 @@
 """内部 IM 路由：/api/im/*"""
 import json
+import os
 import time
+import uuid
+from datetime import datetime
 
-from flask import Blueprint, request, jsonify, g, current_app, Response, stream_with_context
+from flask import Blueprint, request, jsonify, g, current_app, Response, stream_with_context, send_from_directory
 
 from app import db
 from app.models.im import ImConversation, ImConversationMember, ImMessage, ImPresence
@@ -16,9 +19,74 @@ from app.utils.auth import login_required
 
 im_bp = Blueprint('im', __name__)
 
+IM_FILE_EXTS = {
+    'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'md', 'json',
+    'zip', 'rar', '7z', 'tar', 'gz',
+    'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg',
+    'mp3', 'wav', 'm4a', 'aac', 'ogg', 'webm', 'flac', 'amr', 'mp4', 'mov',
+}
+IM_VOICE_EXTS = {'webm', 'ogg', 'mp3', 'wav', 'm4a', 'mp4', 'aac', 'amr'}
+IM_MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+
 
 def _err(message, status=400):
     return jsonify({'success': False, 'message': message}), status
+
+
+@im_bp.route('/upload', methods=['POST'])
+@login_required
+def im_upload_file():
+    try:
+        assert_can_use_im(g.user)
+    except PermissionError as exc:
+        return _err(str(exc), 403)
+    upload_type = (request.form.get('type') or 'file').strip().lower()
+    file = request.files.get('file')
+    if not file or not file.filename:
+        return _err('请选择要上传的文件')
+    original_name = os.path.basename(file.filename)
+    ext = os.path.splitext(original_name)[1].lower().lstrip('.')
+    allowed = IM_VOICE_EXTS if upload_type == 'voice' else IM_FILE_EXTS
+    if not ext or ext not in allowed:
+        return _err('不支持的文件类型')
+    blob = file.stream.read(IM_MAX_UPLOAD_BYTES + 1)
+    if not blob:
+        return _err('文件内容为空')
+    if len(blob) > IM_MAX_UPLOAD_BYTES:
+        return _err('文件大小不能超过 20MB')
+    month = datetime.now().strftime('%Y%m')
+    filename = f'{uuid.uuid4().hex}.{ext}'
+    root = os.path.join(current_app.config['UPLOAD_FOLDER'], 'im')
+    target_dir = os.path.join(root, month)
+    os.makedirs(target_dir, exist_ok=True)
+    with open(os.path.join(target_dir, filename), 'wb') as fh:
+        fh.write(blob)
+    return jsonify({
+        'success': True,
+        'data': {
+            'url': f'/api/im/files/{month}/{filename}',
+            'name': original_name,
+            'size': len(blob),
+            'ext': ext,
+            'mime': (file.mimetype or '')[:100],
+            'type': upload_type,
+        },
+    })
+
+
+@im_bp.route('/files/<path:filename>', methods=['GET'])
+@login_required
+def im_serve_file(filename):
+    try:
+        assert_can_use_im(g.user)
+    except PermissionError as exc:
+        return _err(str(exc), 403)
+    root = os.path.realpath(os.path.join(current_app.config['UPLOAD_FOLDER'], 'im'))
+    target = os.path.realpath(os.path.join(root, filename))
+    if not target.startswith(root + os.sep) or not os.path.isfile(target):
+        return _err('文件不存在', 404)
+    as_attachment = request.args.get('download') == '1'
+    return send_from_directory(root, filename, as_attachment=as_attachment)
 
 
 @im_bp.route('/settings', methods=['GET'])
@@ -171,7 +239,7 @@ def im_messages(conv_id):
         'success': True,
         'data': {
             'conversation': ImService.serialize_conversation(conv, g.user),
-            'messages': [m.to_dict(viewer_id=g.user.id) for m in rows],
+            'messages': ImService.serialize_messages(rows, g.user.id),
             'has_more': has_more,
         },
     })
@@ -189,7 +257,7 @@ def im_send_message(conv_id):
         return _err('会话不存在或无权访问', 404)
     data = request.get_json(silent=True) or {}
     msg_type = data.get('msg_type') or 'text'
-    if msg_type not in ('text', 'share', 'forward_bundle'):
+    if msg_type not in ('text', 'share', 'forward_bundle', 'file', 'voice'):
         return _err('不支持的消息类型')
     content = (data.get('content') or '').strip()
     payload = data.get('payload') or {}
@@ -199,6 +267,39 @@ def im_send_message(conv_id):
         if len(content) > 8000:
             return _err('消息内容过长')
         payload = {}
+    elif msg_type == 'file':
+        url = str(payload.get('url') or '').strip()
+        if not url.startswith('/api/im/files/'):
+            return _err('文件地址无效')
+        name = str(payload.get('name') or '文件')[:200]
+        payload = {
+            'url': url,
+            'name': name,
+            'size': int(payload.get('size') or 0),
+            'ext': str(payload.get('ext') or '')[:20],
+            'mime': str(payload.get('mime') or '')[:100],
+        }
+        if not content:
+            content = f'[文件] {name}'
+    elif msg_type == 'voice':
+        url = str(payload.get('url') or '').strip()
+        if not url.startswith('/api/im/files/'):
+            return _err('语音地址无效')
+        try:
+            duration = max(0.0, float(payload.get('duration') or 0))
+        except (TypeError, ValueError):
+            duration = 0.0
+        if duration > 600:
+            return _err('语音时长过长')
+        payload = {
+            'url': url,
+            'duration': round(duration, 1),
+            'size': int(payload.get('size') or 0),
+            'mime': str(payload.get('mime') or '')[:100],
+            'name': str(payload.get('name') or 'voice')[:200],
+        }
+        if not content:
+            content = f"[语音] {int(round(duration)) or 1}\""
     elif msg_type == 'share':
         share_id = payload.get('share_id')
         share = ChatShare.query.get(int(share_id)) if str(share_id).isdigit() else None
@@ -227,7 +328,7 @@ def im_send_message(conv_id):
         ImService.mark_read(conv.id, sender.id, msg.id)
     except Exception:  # noqa: BLE001
         pass
-    return jsonify({'success': True, 'data': msg.to_dict(viewer_id=sender.id)})
+    return jsonify({'success': True, 'data': ImService.serialize_messages([msg], sender.id)[0]})
 
 
 @im_bp.route('/conversations/<int:conv_id>/read', methods=['POST'])
@@ -250,7 +351,7 @@ def im_recall_message(message_id):
     try:
         assert_can_use_im(g.user)
         msg = ImService.recall_message(message_id, g.user)
-        return jsonify({'success': True, 'data': msg.to_dict(viewer_id=g.user.id)})
+        return jsonify({'success': True, 'data': ImService.serialize_messages([msg], g.user.id)[0]})
     except ValueError as exc:
         return _err(str(exc))
     except PermissionError as exc:
@@ -272,7 +373,7 @@ def im_forward_messages():
         return jsonify({
             'success': True,
             'data': [
-                {'conversation_id': cid, 'message': msg.to_dict(viewer_id=g.user.id)}
+                {'conversation_id': cid, 'message': ImService.serialize_messages([msg], g.user.id)[0]}
                 for cid, msg in results
             ],
         })

@@ -144,6 +144,8 @@
 
     <!-- AI宠物助手（个人中心可开关/换造型，默认开启）：点击弹出对话窗，可拖动 -->
     <AiPet v-if="petEnabled" :pet-style="petStyle" />
+    <!-- 全局内部消息提醒（被@ / 私信，多条以列表展示） -->
+    <ImNotifyPanel />
 
     <el-dialog
       v-model="passwordDialogVisible"
@@ -378,6 +380,7 @@ import ThemeSwitch from './ThemeSwitch.vue'
 import TagsView from './TagsView.vue'
 import TaskBadge from './TaskBadge.vue'
 import AiPet from './AiPet.vue'
+import ImNotifyPanel from './ImNotifyPanel.vue'
 import WidgetDock from './widgets/WidgetDock.vue'
 import { useWidgetsStore } from '../stores/widgets'
 import RobotPet from './pets/RobotPet.vue'

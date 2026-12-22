@@ -1,6 +1,5 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
-import { ElNotification } from 'element-plus'
 import api from '../api'
 import router from '../router'
 
@@ -11,7 +10,14 @@ let started = false
 let visibilityHandler = null
 
 export const useImStore = defineStore('im', () => {
-  const settings = ref({ im_enabled: true, can_use_im: false, max_recipients: 50 })
+  const settings = ref({
+    im_enabled: true,
+    can_use_im: false,
+    max_recipients: 50,
+    current_user_id: null,
+    current_user_name: '',
+    current_user_avatar: '',
+  })
   const initialized = ref(false)
   const conversations = ref([])
   const contacts = ref([])
@@ -25,6 +31,10 @@ export const useImStore = defineStore('im', () => {
   const unreadTotal = ref(0)
   const connectedMode = ref('off') // 'sse' | 'poll' | 'off'
   const sending = ref(false)
+  // 消息提醒列表（被@、私信等），多条时以列表形式在全局弹窗展示
+  const notifications = ref([])
+  // 跳转定位目标：{ convId, msgId, ts }
+  const focusTarget = ref(null)
 
   let baseTitle = ''
   const notifiedMessageIds = new Set()
@@ -125,6 +135,9 @@ export const useImStore = defineStore('im', () => {
     const list = messagesMap.value[convId] || []
     const lastId = list.length ? list[list.length - 1].id : 0
     await markRead(convId, lastId)
+    if (notifications.value.some(n => n.convId === convId)) {
+      notifications.value = notifications.value.filter(n => n.convId !== convId)
+    }
   }
 
   async function loadMessages(convId) {
@@ -191,11 +204,10 @@ export const useImStore = defineStore('im', () => {
         conv.last_message = {
           id: msg.id,
           msg_type: msg.msg_type,
-          content: msg.msg_type === 'share' ? `[分享] ${msg.payload?.title || 'AI 对话'}`
-            : msg.msg_type === 'forward_bundle' ? '[合并转发的聊天记录]'
-              : (msg.content || '').slice(0, 120),
+          content: messagePreviewText(msg, 120),
           sender_id: msg.sender_id,
           sender_name: msg.sender_name,
+          sender_avatar: msg.sender_avatar || '',
           created_at: msg.created_at,
         }
         conv.last_message_at = msg.created_at
@@ -252,37 +264,97 @@ export const useImStore = defineStore('im', () => {
     return res.data || []
   }
 
+  // 消息预览文案（用于会话列表、通知列表）
+  function messagePreviewText(msg, maxLen = 120) {
+    if (!msg) return ''
+    let preview = ''
+    if (msg.msg_type === 'share') {
+      preview = `[分享] ${msg.payload?.title || 'AI 对话'}`
+    } else if (msg.msg_type === 'forward_bundle') {
+      preview = '[合并转发的聊天记录]'
+    } else if (msg.msg_type === 'file') {
+      preview = `[文件] ${msg.payload?.name || (msg.content || '').replace('[文件]', '').trim() || '文件'}`
+    } else if (msg.msg_type === 'voice') {
+      const dur = Math.max(1, Math.round(Number(msg.payload?.duration) || 0))
+      preview = `[语音] ${dur}"`
+    } else {
+      preview = msg.content || ''
+    }
+    return maxLen ? preview.slice(0, maxLen) : preview
+  }
+
+  // 判断消息是否提及了当前用户
+  function isMentionedMe(msg) {
+    if (!msg || !msg.payload) return false
+    const uid = settings.value.current_user_id
+    if (!uid) return false
+    if (msg.payload.mention_all) return true
+    const mentions = msg.payload.mentions
+    if (Array.isArray(mentions) && mentions.some(m => Number(m.id) === Number(uid))) return true
+    return false
+  }
+
+  function pushNotification(msg, conv, kind) {
+    if (!msg || !msg.id) return
+    if (notifications.value.some(n => n.messageId === msg.id)) return
+    const item = {
+      id: `n-${msg.id}`,
+      messageId: msg.id,
+      convId: msg.conversation_id,
+      conversation_id: msg.conversation_id,
+      convType: conv?.type || 'private',
+      convTitle: conv ? conv.title : (msg.sender_name || '新消息'),
+      kind, // 'mention' | 'private' | 'group'
+      senderId: msg.sender_id,
+      senderName: msg.sender_name || '用户',
+      senderAvatar: msg.sender_avatar || '',
+      msgType: msg.msg_type,
+      preview: messagePreviewText(msg, 160),
+      createdAt: msg.created_at || new Date().toISOString(),
+    }
+    notifications.value = [item, ...notifications.value].slice(0, 50)
+  }
+
+  function dismissNotification(id) {
+    notifications.value = notifications.value.filter(n => n.id !== id)
+  }
+
+  function clearNotifications() {
+    notifications.value = []
+  }
+
+  function jumpToMessage(convId, msgId) {
+    focusTarget.value = { convId, msgId, ts: Date.now() }
+  }
+
+  function openNotification(item) {
+    if (!item) return
+    dismissNotification(item.id)
+    jumpToMessage(item.convId, item.messageId)
+    router.push({ path: '/im', query: { conv: item.convId, msg: item.messageId } }).catch(() => {})
+  }
+
   function handleIncomingMessages(messages, maybeNewConvs) {
     if (Array.isArray(maybeNewConvs)) setConversations(maybeNewConvs)
     if (!Array.isArray(messages) || !messages.length) return
     messages.forEach(msg => {
       const convId = msg.conversation_id
       const conv = conversations.value.find(c => c.id === convId)
+      const viewingActive = convId === activeId.value && !document.hidden
       if (convId === activeId.value) {
         appendMessage(convId, msg)
         if (!document.hidden) markRead(convId, msg.id)
       }
-      const isMine = msg.is_mine === true
-      if (isMine) return
-      if (convId === activeId.value && !document.hidden) return
+      if (msg.is_mine === true) return
       if (notifiedMessageIds.has(msg.id)) return
       notifiedMessageIds.add(msg.id)
-      const title = conv ? conv.title : (msg.sender_name || '新消息')
-      let preview = msg.content || ''
-      if (msg.msg_type === 'share') preview = `[分享] ${msg.payload?.title || 'AI 对话'}`
-      else if (msg.msg_type === 'forward_bundle') preview = '[合并转发的聊天记录]'
-      if (conv && conv.is_muted) return
-      ElNotification({
-        title: `内部消息 · ${title}`,
-        message: preview.slice(0, 120),
-        type: 'info',
-        duration: 4500,
-        onClick: () => {
-          if (convId) {
-            router.push({ path: '/im', query: { conv: convId } }).catch(() => {})
-          }
-        },
-      })
+      if (viewingActive) return
+      const mentionedMe = conv?.type === 'group' && isMentionedMe(msg)
+      // 免打扰的群/会话仅在被@时提醒
+      if (conv?.is_muted && !mentionedMe) return
+      const isPrivate = conv ? conv.type === 'private' : false
+      const kind = mentionedMe ? 'mention' : (isPrivate ? 'private' : 'group')
+      pushNotification(msg, conv, kind)
     })
   }
 
@@ -435,6 +507,9 @@ export const useImStore = defineStore('im', () => {
     hasMoreMap.value = {}
     cursor.value = 0
     unreadTotal.value = 0
+    notifications.value = []
+    focusTarget.value = null
+    notifiedMessageIds.clear()
     updateTitle()
   }
 
@@ -447,8 +522,10 @@ export const useImStore = defineStore('im', () => {
   return {
     settings, initialized, conversations, contacts, contactsLoaded, activeId,
     messagesMap, hasMoreMap, loadingMessages, loadingOlder, cursor, unreadTotal,
-    connectedMode, sending,
+    connectedMode, sending, notifications, focusTarget,
     activeConversation, activeMessages,
+    messagePreviewText, isMentionedMe, dismissNotification, clearNotifications,
+    openNotification, jumpToMessage,
     fetchSettings, refreshConversations, loadContacts, toggleStar,
     openPrivate, createGroup, upsertConversation, updateConversation,
     openConversation, loadMessages, loadOlderMessages, markRead,

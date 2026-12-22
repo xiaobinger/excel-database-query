@@ -156,16 +156,65 @@ class ImService:
             content = '[分享] ' + (payload.get('title') or 'AI 对话')
         elif msg.msg_type == 'forward_bundle':
             content = '[合并转发的聊天记录]'
+        elif msg.msg_type == 'file':
+            payload = msg.get_payload()
+            content = '[文件] ' + (payload.get('name') or content.replace('[文件]', '').strip() or '文件')
+        elif msg.msg_type == 'voice':
+            payload = msg.get_payload()
+            content = f"[语音] {int(round(float(payload.get('duration') or 0))) or 1}\""
         elif msg.msg_type == 'ai':
             content = content[:60]
+        sender_avatar = ''
+        if msg.sender_id:
+            sender = User.query.get(msg.sender_id)
+            sender_avatar = (sender.avatar or '') if sender else ''
         return {
             'id': msg.id,
             'msg_type': msg.msg_type,
             'content': content[:120],
             'sender_id': msg.sender_id,
             'sender_name': msg.sender_name or '',
+            'sender_avatar': sender_avatar,
             'created_at': beijing_isoformat(msg.created_at),
         }
+
+    @staticmethod
+    def serialize_messages(rows, viewer_id):
+        rows = list(rows or [])
+        sender_ids = {m.sender_id for m in rows if m.sender_id}
+        avatar_map = {}
+        if sender_ids:
+            for u in User.query.filter(User.id.in_(list(sender_ids))).all():
+                avatar_map[u.id] = u.avatar or ''
+        return [
+            m.to_dict(viewer_id=viewer_id, sender_avatar=avatar_map.get(m.sender_id, ''))
+            for m in rows
+        ]
+
+    @staticmethod
+    def _resolve_mentions(conv, sender_id, content):
+        """解析群聊文本中的 @成员，返回 payload 片段。"""
+        if not conv or conv.type != 'group' or not content:
+            return {}
+        rows = ImConversationMember.query.filter_by(conversation_id=conv.id).all()
+        member_ids = [r.user_id for r in rows if r.user_id != sender_id]
+        if not member_ids:
+            return {}
+        users = User.query.filter(User.id.in_(member_ids)).all()
+        text = content or ''
+        lower = text.lower()
+        mention_all = ('@all' in lower) or ('@所有人' in text)
+        mentioned = []
+        for u in users:
+            if mention_all:
+                mentioned.append({'id': u.id, 'name': _display_name(u)})
+                continue
+            names = [u.display_name, u.username]
+            if any(n and (f'@{str(n).lower()}') in lower for n in names):
+                mentioned.append({'id': u.id, 'name': _display_name(u)})
+        if not mentioned:
+            return {}
+        return {'mentions': mentioned, 'mention_all': mention_all}
 
     @staticmethod
     def serialize_conversation(conv, viewer, online_map=None, star_ids=None):
@@ -257,6 +306,11 @@ class ImService:
             ).first()
             if existing:
                 return existing
+        merged_payload = dict(payload or {})
+        if (msg_type or 'text') == 'text' and sender_id:
+            mentions = ImService._resolve_mentions(conv, sender_id, content or '')
+            if mentions:
+                merged_payload.update(mentions)
         msg = ImMessage(
             conversation_id=conv.id,
             sender_id=sender_id,
@@ -265,8 +319,8 @@ class ImService:
             content=content or '',
             client_uuid=client_uuid,
         )
-        if payload:
-            msg.set_payload(payload)
+        if merged_payload:
+            msg.set_payload(merged_payload)
         db.session.add(msg)
         db.session.flush()
         conv.last_message_id = msg.id
@@ -366,7 +420,7 @@ class ImService:
             rows = query.limit(201).all()
             has_more = len(rows) > 200
             rows = rows[:200]
-            messages = [m.to_dict(viewer_id=user_id) for m in rows]
+            messages = ImService.serialize_messages(rows, user_id)
             if rows:
                 latest_id = max(latest_id, rows[-1].id)
 
@@ -462,7 +516,7 @@ class ImService:
                     ids = ImService.member_ids(conv.id)
                     peer_id = next((i for i in ids if i != user_id), None)
                     conv_title = _display_name(User.query.get(peer_id)) if peer_id else '会话'
-            item = msg.to_dict(viewer_id=user_id)
+            item = ImService.serialize_messages([msg], user_id)[0]
             item['conversation_title'] = conv_title
             result.append(item)
         return result
@@ -487,6 +541,22 @@ class ImService:
                 'title': payload.get('title', '合并转发的聊天记录'),
                 'count': payload.get('count', len(payload.get('messages', []))),
                 'messages': payload.get('messages', []),
+            }
+        elif msg.msg_type == 'file':
+            payload = {
+                'url': payload.get('url', ''),
+                'name': payload.get('name', ''),
+                'size': payload.get('size', 0),
+                'ext': payload.get('ext', ''),
+                'mime': payload.get('mime', ''),
+            }
+        elif msg.msg_type == 'voice':
+            payload = {
+                'url': payload.get('url', ''),
+                'duration': payload.get('duration', 0),
+                'size': payload.get('size', 0),
+                'mime': payload.get('mime', ''),
+                'name': payload.get('name', ''),
             }
         else:
             payload = {}
@@ -563,6 +633,18 @@ class ImService:
                     msg = ImService.create_message(
                         conv, user.id, sender_name, 'forward_bundle',
                         src.content or '[合并转发的聊天记录]', payload
+                    )
+                elif src.msg_type == 'file':
+                    payload = src.get_payload()
+                    msg = ImService.create_message(
+                        conv, user.id, sender_name, 'file',
+                        src.content or f"[文件] {payload.get('name') or '文件'}", payload
+                    )
+                elif src.msg_type == 'voice':
+                    payload = src.get_payload()
+                    msg = ImService.create_message(
+                        conv, user.id, sender_name, 'voice',
+                        src.content or '[语音]', payload
                     )
                 else:
                     msg = ImService.create_message(

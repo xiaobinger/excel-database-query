@@ -487,6 +487,17 @@ const im = {
   markRead: (id, lastMessageId) => http.post(`/im/conversations/${id}/read`, { last_message_id: lastMessageId }),
   recall: (msgId) => http.post(`/im/messages/${msgId}/recall`),
   forwardMessages: (data) => http.post('/im/messages/forward', data),
+  uploadFile: (file, type = 'file') => {
+    const fd = new FormData()
+    fd.append('file', file)
+    fd.append('type', type)
+    return http.post('/im/upload', fd, { headers: { 'Content-Type': 'multipart/form-data' } })
+  },
+  authFileUrl: (url) => {
+    if (!url) return ''
+    const token = localStorage.getItem('token') || ''
+    return `${url}${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`
+  },
   poll: (params) => http.get('/im/poll', { params }),
   search: (q) => http.get('/im/search', { params: { q } }),
   streamUrl: (afterId, activeConv) => {

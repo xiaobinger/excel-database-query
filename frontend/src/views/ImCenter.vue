@@ -124,7 +124,7 @@
                 :key="msg.id"
                 :data-msg-id="msg.id"
                 class="im-msg-row"
-                :class="{ mine: msg.is_mine, system: msg.msg_type === 'system' || msg.msg_type === 'recalled', 'selectable': selectMode && isSelectable(msg), 'selected': selectMode && selectedMessageIds.includes(msg.id) }"
+                :class="{ mine: msg.is_mine, system: msg.msg_type === 'system' || msg.msg_type === 'recalled', mentioned: msgMentionedMe(msg), 'selectable': selectMode && isSelectable(msg), 'selected': selectMode && selectedMessageIds.includes(msg.id) }"
                 @click="selectMode && isSelectable(msg) && toggleSelectMessage(msg.id)"
               >
                 <el-checkbox
@@ -139,10 +139,11 @@
                 </template>
                 <template v-else>
                   <div v-if="!msg.is_mine" class="im-msg-avatar">
-                    <i class="fas fa-user"></i>
+                    <img v-if="msg.sender_avatar" :src="avatarSrc(msg.sender_avatar)" alt="" />
+                    <i v-else class="fas fa-user"></i>
                   </div>
                   <div class="im-msg-body">
-                    <div v-if="!msg.is_mine && store.activeConversation.type === 'group'" class="im-msg-sender">{{ msg.sender_name }}</div>
+                    <div v-if="!msg.is_mine" class="im-msg-sender">{{ msg.sender_name || '用户' }}</div>
                     <div class="im-msg-bubble" :class="[msg.msg_type, { ai: msg.msg_type === 'ai' }]">
                       <!-- 分享卡片 -->
                       <template v-if="msg.msg_type === 'share'">
@@ -175,15 +176,51 @@
                           <div class="im-bundle-meta">共 {{ msg.payload?.count || (msg.payload?.messages || []).length }} 条 · 点击查看</div>
                         </div>
                       </template>
+                      <!-- 文件 -->
+                      <template v-else-if="msg.msg_type === 'file'">
+                        <div class="im-file-card" @click="downloadAttachment(msg)">
+                          <div class="im-file-icon">
+                            <i class="fas" :class="fileIconClass(msg.payload?.ext, msg.payload?.name)"></i>
+                          </div>
+                          <div class="im-file-info">
+                            <div class="im-file-name">{{ msg.payload?.name || '文件' }}</div>
+                            <div class="im-file-meta">{{ formatFileSize(msg.payload?.size) }} · 点击下载</div>
+                          </div>
+                          <i class="fas fa-download im-file-dl"></i>
+                        </div>
+                      </template>
+                      <!-- 语音 -->
+                      <template v-else-if="msg.msg_type === 'voice'">
+                        <div
+                          class="im-voice-card"
+                          :class="{ playing: playingAudioId === msg.id }"
+                          :style="{ width: voiceWidth(msg) }"
+                          @click="toggleVoice(msg)"
+                        >
+                          <i class="fas" :class="playingAudioId === msg.id ? 'fa-pause' : 'fa-play'"></i>
+                          <span class="im-voice-wave"><i></i><i></i><i></i><i></i><i></i></span>
+                          <span class="im-voice-duration">{{ voiceDuration(msg) }}"</span>
+                        </div>
+                      </template>
                       <!-- 文本 / AI -->
                       <template v-else>
-                        <div class="im-msg-text" :class="{ ai: msg.msg_type === 'ai' }">{{ msg.content }}</div>
+                        <div class="im-msg-text" :class="{ ai: msg.msg_type === 'ai' }">
+                          <template v-if="msg.msg_type === 'text'">
+                            <span
+                              v-for="(seg, si) in textSegments(msg)"
+                              :key="si"
+                              :class="{ 'im-mention': seg.mention, 'im-mention-me': seg.me }"
+                            >{{ seg.text }}</span>
+                          </template>
+                          <template v-else>{{ msg.content }}</template>
+                        </div>
                       </template>
                     </div>
                     <div class="im-msg-time">{{ formatTime(msg.created_at) }}</div>
                   </div>
                   <div v-if="msg.is_mine" class="im-msg-avatar mine">
-                    <i class="fas fa-user"></i>
+                    <img v-if="myAvatar" :src="avatarSrc(myAvatar)" alt="" />
+                    <i v-else class="fas fa-user"></i>
                   </div>
                   <div class="im-msg-ops">
                     <el-button text size="small" title="转发" @click.stop="startForward([msg])">
@@ -221,8 +258,71 @@
                 <el-button text size="small" title="多选消息" @click="enterSelectMode([])">
                   <i class="fas fa-check-square"></i>
                 </el-button>
-                <span class="im-composer-tip">
-                  支持 @AI 提问或总结分享内容
+                <el-popover v-model:visible="emojiVisible" placement="top-start" :width="292" trigger="click">
+                  <template #reference>
+                    <el-button text size="small" title="表情">
+                      <i class="far fa-smile"></i>
+                    </el-button>
+                  </template>
+                  <div class="im-emoji-grid">
+                    <button
+                      v-for="emoji in EMOJI_LIST"
+                      :key="emoji"
+                      type="button"
+                      class="im-emoji-item"
+                      @click="insertEmoji(emoji)"
+                    >{{ emoji }}</button>
+                  </div>
+                </el-popover>
+                <el-popover
+                  v-if="store.activeConversation.type === 'group'"
+                  v-model:visible="mentionVisible"
+                  placement="top-start"
+                  :width="240"
+                  trigger="click"
+                >
+                  <template #reference>
+                    <el-button text size="small" title="@ 群成员">
+                      <i class="fas fa-at"></i>
+                    </el-button>
+                  </template>
+                  <div class="im-mention-picker">
+                    <div class="im-mention-picker-title">选择要提醒的成员</div>
+                    <div class="im-mention-all" @click="insertMention('所有人')">
+                      <i class="fas fa-bullhorn"></i> 所有人
+                    </div>
+                    <div
+                      v-for="m in mentionCandidates"
+                      :key="m.id"
+                      class="im-mention-item"
+                      @click="insertMention(m.display_name)"
+                    >
+                      {{ m.display_name }}
+                    </div>
+                    <div v-if="!mentionCandidates.length" class="im-empty-small">暂无可提醒的成员</div>
+                  </div>
+                </el-popover>
+                <el-button text size="small" title="发送文件（≤20MB）" :loading="uploadingFile" @click="pickFile">
+                  <i class="fas fa-paperclip"></i>
+                </el-button>
+                <input ref="fileInputRef" type="file" class="im-hidden-input" @change="onFilePicked" />
+                <el-button
+                  text
+                  size="small"
+                  :title="recording ? '停止并发送语音' : '录制语音'"
+                  :class="{ 'im-recording-btn': recording }"
+                  @click="toggleRecording"
+                >
+                  <i class="fas" :class="recording ? 'fa-stop' : 'fa-microphone'"></i>
+                </el-button>
+                <span v-if="recording" class="im-recording-tip">
+                  <span class="rec-dot"></span>
+                  录音中 {{ recordSeconds }}"（最长 {{ MAX_RECORD_SECONDS }} 秒）
+                  <el-button text size="small" type="danger" @click="cancelRecording">取消</el-button>
+                </span>
+                <span v-else-if="uploadingFile" class="im-composer-tip">文件上传中，请稍候...</span>
+                <span v-else class="im-composer-tip">
+                  支持表情、文件、语音{{ store.activeConversation.type === 'group' ? '，@ 群成员可提醒对方' : '' }}
                   <template v-if="store.settings.max_recipients"> · 单次最多转发 {{ store.settings.max_recipients }} 人</template>
                 </span>
               </div>
@@ -402,6 +502,7 @@
 import { ref, reactive, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import api from '../api'
 import { useImStore } from '../stores/im'
 import { useAppStore } from '../stores'
 import ShareViewerDialog from '../components/share/ShareViewerDialog.vue'
@@ -413,7 +514,18 @@ const store = useImStore()
 const appStore = useAppStore()
 
 const currentUser = computed(() => appStore.user || {})
-const currentUserId = computed(() => currentUser.value.id || null)
+const currentUserId = computed(() => currentUser.value.id || store.settings.current_user_id || null)
+const myAvatar = computed(() => store.settings.current_user_avatar || currentUser.value.avatar || '')
+
+const EMOJI_LIST = [
+  '😀', '😁', '😂', '🤣', '😊', '😍', '🥰', '😘',
+  '😎', '🤔', '😅', '😭', '😡', '😴', '😱', '🤝',
+  '👍', '👎', '👏', '🙏', '💪', '👌', '✌️', '❤️',
+  '🔥', '🎉', '💯', '✅', '❌', '⭐', '💡', '🚀',
+  '📌', '📎', '📁', '📷', '🎵', '☕', '🍺', '🌹',
+]
+const MAX_FILE_SIZE = 20 * 1024 * 1024
+const MAX_RECORD_SECONDS = 120
 
 const draft = ref('')
 const searchKeyword = ref('')
@@ -476,8 +588,85 @@ function previewText(conv) {
   const prefix = lm.sender_name ? `${lm.sender_name}：` : ''
   if (lm.msg_type === 'share') return `${prefix}[分享] ${lm.payload?.title || lm.content || ''}`
   if (lm.msg_type === 'forward_bundle') return `${prefix}[合并转发]`
+  if (lm.msg_type === 'file') return `${prefix}${lm.content || '[文件]'}`
+  if (lm.msg_type === 'voice') return `${prefix}${lm.content || '[语音]'}`
   if (lm.msg_type === 'ai') return `${prefix}[AI] ${lm.content || ''}`
   return `${prefix}${lm.content || ''}`
+}
+
+function avatarSrc(avatar) {
+  return avatar ? `/api/auth/avatar/${avatar}` : ''
+}
+
+function msgMentionedMe(msg) {
+  if (!msg || msg.is_mine || msg.msg_type !== 'text') return false
+  const payload = msg.payload || {}
+  if (payload.mention_all) return true
+  const uid = currentUserId.value
+  if (!uid) return false
+  return (payload.mentions || []).some(m => Number(m.id) === Number(uid))
+}
+
+// 将文本按 @提及 拆分为片段，用于高亮显示
+function textSegments(msg) {
+  const text = msg?.content || ''
+  if (!msg || msg.msg_type !== 'text' || !text) return [{ text, mention: false, me: false }]
+  const payload = msg.payload || {}
+  const names = []
+  ;(payload.mentions || []).forEach(m => { if (m?.name) names.push(m.name) })
+  if (payload.mention_all) names.push('所有人')
+  if (!names.length) return [{ text, mention: false, me: false }]
+  const uid = currentUserId.value
+  const myNames = new Set(
+    (payload.mentions || [])
+      .filter(m => Number(m.id) === Number(uid))
+      .map(m => m.name)
+  )
+  const pattern = [...new Set(names)]
+    .sort((a, b) => b.length - a.length)
+    .map(n => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('|')
+  const re = new RegExp(`@(?:${pattern})`, 'g')
+  const segments = []
+  let last = 0
+  let m
+  while ((m = re.exec(text))) {
+    if (m.index > last) segments.push({ text: text.slice(last, m.index), mention: false, me: false })
+    const token = m[0]
+    const isMe = !!payload.mention_all || myNames.has(token.slice(1))
+    segments.push({ text: token, mention: true, me: isMe })
+    last = m.index + token.length
+  }
+  if (last < text.length) segments.push({ text: text.slice(last), mention: false, me: false })
+  return segments.length ? segments : [{ text, mention: false, me: false }]
+}
+
+function fileIconClass(ext, name = '') {
+  const e = String(ext || (name.includes('.') ? name.split('.').pop() : '') || '').toLowerCase()
+  if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg'].includes(e)) return 'fa-file-image'
+  if (['pdf'].includes(e)) return 'fa-file-pdf'
+  if (['doc', 'docx'].includes(e)) return 'fa-file-word'
+  if (['xls', 'xlsx', 'csv'].includes(e)) return 'fa-file-excel'
+  if (['ppt', 'pptx'].includes(e)) return 'fa-file-powerpoint'
+  if (['zip', 'rar', '7z', 'tar', 'gz'].includes(e)) return 'fa-file-archive'
+  if (['mp3', 'wav', 'ogg', 'm4a', 'webm', 'amr'].includes(e)) return 'fa-file-audio'
+  if (['mp4', 'mov', 'avi', 'mkv'].includes(e)) return 'fa-file-video'
+  return 'fa-file'
+}
+
+function formatFileSize(size) {
+  const n = Number(size) || 0
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / 1024 / 1024).toFixed(2)} MB`
+}
+
+function voiceDuration(msg) {
+  return Math.max(1, Math.round(Number(msg?.payload?.duration) || 0))
+}
+
+function voiceWidth(msg) {
+  return `${Math.min(280, 96 + voiceDuration(msg) * 4)}px`
 }
 
 function isSelectable(msg) {
@@ -495,6 +684,8 @@ function bundlePreview(msg, clamp = true) {
   if (!msg) return ''
   if (msg.msg_type === 'share') return `[分享] ${msg.payload?.title || 'AI 对话分享'}`
   if (msg.msg_type === 'forward_bundle') return `[合并转发] ${msg.payload?.title || ''}`
+  if (msg.msg_type === 'file') return `[文件] ${msg.payload?.name || '文件'}`
+  if (msg.msg_type === 'voice') return `[语音] ${Math.max(1, Math.round(Number(msg.payload?.duration) || 0))}"`
   const text = msg.content || ''
   return clamp ? text.slice(0, 60) : text
 }
@@ -620,6 +811,311 @@ function onComposerKeydown(e) {
     e.preventDefault()
     sendDraft()
   }
+}
+
+function genClientUuid() {
+  return crypto?.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+}
+
+// 表情与 @ 提及
+const emojiVisible = ref(false)
+const mentionVisible = ref(false)
+
+const mentionCandidates = computed(() =>
+  groupMembers.value.filter(m => Number(m.id) !== Number(currentUserId.value))
+)
+
+function appendToDraft(text) {
+  const cur = draft.value
+  if (!cur) draft.value = text
+  else if (cur.endsWith(' ') || cur.endsWith('\n')) draft.value = cur + text
+  else draft.value = cur + ' ' + text
+}
+
+function insertEmoji(emoji) {
+  draft.value = (draft.value || '') + emoji
+  emojiVisible.value = false
+}
+
+function insertMention(name) {
+  const text = `@${name} `
+  const cur = draft.value
+  if (!cur) draft.value = text
+  else if (cur.endsWith(' ') || cur.endsWith('\n')) draft.value = cur + text
+  else draft.value = cur + ' ' + text
+  mentionVisible.value = false
+}
+
+// 文件上传与发送
+const fileInputRef = ref(null)
+const uploadingFile = ref(false)
+
+function pickFile() {
+  fileInputRef.value?.click()
+}
+
+async function onFilePicked(e) {
+  const file = e.target.files?.[0]
+  e.target.value = ''
+  const convId = store.activeId
+  if (!file || !convId) return
+  if (file.size > MAX_FILE_SIZE) {
+    ElMessage.warning('文件大小不能超过 20MB')
+    return
+  }
+  uploadingFile.value = true
+  try {
+    const res = await api.im.uploadFile(file, 'file')
+    const info = res.data || {}
+    if (!info.url) throw new Error('上传失败')
+    await store.sendMessage(convId, {
+      msg_type: 'file',
+      content: `[文件] ${info.name || file.name}`,
+      payload: {
+        url: info.url,
+        name: info.name || file.name,
+        size: info.size || file.size,
+        ext: info.ext || (file.name.includes('.') ? file.name.split('.').pop().toLowerCase() : ''),
+        mime: info.mime || file.type || '',
+      },
+      client_uuid: genClientUuid(),
+    })
+    await scrollToBottom()
+  } catch {
+    ElMessage.error('文件上传失败')
+  } finally {
+    uploadingFile.value = false
+  }
+}
+
+async function downloadAttachment(msg) {
+  const url = msg?.payload?.url
+  if (!url) return
+  try {
+    const token = localStorage.getItem('token') || ''
+    const resp = await fetch(`${url}${url.includes('?') ? '&' : '?'}download=1`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+    if (!resp.ok) throw new Error('下载失败')
+    const blob = await resp.blob()
+    const objUrl = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = objUrl
+    a.download = msg.payload?.name || '文件'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(objUrl), 1000)
+  } catch {
+    ElMessage.error('文件下载失败，请稍后重试')
+  }
+}
+
+// 语音录制与播放
+const recording = ref(false)
+const recordSeconds = ref(0)
+const playingAudioId = ref(null)
+
+let mediaRecorder = null
+let mediaStream = null
+let recordChunks = []
+let recordTimer = null
+let recordCancelled = false
+let recordConvId = null
+let audioPlayer = null
+
+const recordingSupported = typeof window !== 'undefined'
+  && !!navigator.mediaDevices?.getUserMedia
+  && typeof window.MediaRecorder !== 'undefined'
+
+function cleanupRecorder() {
+  if (recordTimer) {
+    clearInterval(recordTimer)
+    recordTimer = null
+  }
+  if (mediaStream) {
+    try { mediaStream.getTracks().forEach(t => t.stop()) } catch {}
+    mediaStream = null
+  }
+  mediaRecorder = null
+  recordChunks = []
+}
+
+async function toggleRecording() {
+  if (recording.value) {
+    stopRecording(false)
+    return
+  }
+  if (!recordingSupported) {
+    ElMessage.warning('当前浏览器不支持语音录制，请更换 Chrome/Edge 等新版浏览器')
+    return
+  }
+  const convId = store.activeId
+  if (!convId) return
+  recordConvId = convId
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true })
+  } catch {
+    ElMessage.error('无法访问麦克风，请检查浏览器权限设置')
+    return
+  }
+  const preferTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus']
+  const mimeType = preferTypes.find(t => {
+    try { return window.MediaRecorder.isTypeSupported?.(t) } catch { return false }
+  }) || ''
+  try {
+    mediaRecorder = mimeType ? new MediaRecorder(mediaStream, { mimeType }) : new MediaRecorder(mediaStream)
+  } catch {
+    cleanupRecorder()
+    ElMessage.error('语音录制初始化失败')
+    return
+  }
+  recordChunks = []
+  recordCancelled = false
+  mediaRecorder.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size) recordChunks.push(ev.data)
+  }
+  mediaRecorder.onstop = () => finishRecording()
+  try {
+    mediaRecorder.start()
+  } catch {
+    cleanupRecorder()
+    ElMessage.error('语音录制启动失败')
+    return
+  }
+  recording.value = true
+  recordSeconds.value = 0
+  recordTimer = setInterval(() => {
+    recordSeconds.value += 1
+    if (recordSeconds.value >= MAX_RECORD_SECONDS) stopRecording(false)
+  }, 1000)
+}
+
+function stopRecording(cancel = false) {
+  recordCancelled = cancel
+  if (recordTimer) {
+    clearInterval(recordTimer)
+    recordTimer = null
+  }
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+    try {
+      mediaRecorder.stop()
+    } catch {
+      finishRecording()
+    }
+  } else {
+    finishRecording()
+  }
+}
+
+function cancelRecording() {
+  stopRecording(true)
+}
+
+async function finishRecording() {
+  const cancelled = recordCancelled
+  const chunks = recordChunks.slice()
+  const duration = Math.max(1, recordSeconds.value)
+  const mime = mediaRecorder?.mimeType || chunks[0]?.type || 'audio/webm'
+  const convId = recordConvId
+  recording.value = false
+  recordSeconds.value = 0
+  cleanupRecorder()
+  if (cancelled || !chunks.length || !convId) return
+  const baseMime = mime.split(';')[0].trim()
+  const extMap = { 'audio/webm': 'webm', 'audio/mp4': 'm4a', 'audio/ogg': 'ogg', 'audio/wav': 'wav', 'audio/mpeg': 'mp3' }
+  const ext = extMap[baseMime] || 'webm'
+  const blob = new Blob(chunks, { type: baseMime })
+  const fileName = `voice-${Date.now()}.${ext}`
+  const file = new File([blob], fileName, { type: baseMime })
+  try {
+    const res = await api.im.uploadFile(file, 'voice')
+    const info = res.data || {}
+    if (!info.url) throw new Error('上传失败')
+    await store.sendMessage(convId, {
+      msg_type: 'voice',
+      content: `[语音] ${duration}"`,
+      payload: {
+        url: info.url,
+        duration,
+        size: info.size || blob.size,
+        mime: info.mime || baseMime,
+        name: info.name || fileName,
+      },
+      client_uuid: genClientUuid(),
+    })
+    if (convId === store.activeId) await scrollToBottom()
+  } catch {
+    ElMessage.error('语音发送失败，请重试')
+  }
+}
+
+function stopVoice() {
+  if (audioPlayer) {
+    try { audioPlayer.pause() } catch {}
+    audioPlayer = null
+  }
+  playingAudioId.value = null
+}
+
+function toggleVoice(msg) {
+  const url = msg?.payload?.url
+  if (!url) return
+  if (playingAudioId.value === msg.id && audioPlayer) {
+    stopVoice()
+    return
+  }
+  stopVoice()
+  const audio = new Audio(api.im.authFileUrl(url))
+  audioPlayer = audio
+  playingAudioId.value = msg.id
+  audio.onended = () => {
+    if (playingAudioId.value === msg.id) stopVoice()
+  }
+  audio.onerror = () => {
+    if (playingAudioId.value === msg.id) stopVoice()
+    ElMessage.error('语音播放失败')
+  }
+  audio.play().catch(() => {
+    if (playingAudioId.value === msg.id) stopVoice()
+    ElMessage.error('语音播放失败')
+  })
+}
+
+// 跳转定位到指定消息
+let focusHighlightTimer = null
+let pendingFocusMsgId = null
+
+async function focusOnMessage(convId, msgId) {
+  if (!convId) return
+  pendingFocusMsgId = msgId ? Number(msgId) : null
+  await store.openConversation(convId)
+  mobileChatOpen.value = true
+  mobileContactsOpen.value = false
+  await nextTick()
+  if (!msgId) {
+    pendingFocusMsgId = null
+    scrollToBottom()
+    return
+  }
+  const el = messageScrollRef.value?.querySelector(`[data-msg-id="${msgId}"]`)
+  if (el) {
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    el.classList.add('im-msg-flash')
+    if (focusHighlightTimer) clearTimeout(focusHighlightTimer)
+    focusHighlightTimer = setTimeout(() => {
+      el.classList.remove('im-msg-flash')
+      pendingFocusMsgId = null
+    }, 2000)
+  } else {
+    scrollToBottom()
+    pendingFocusMsgId = null
+  }
+}
+
+function handleFocusTarget(target) {
+  if (!target?.convId) return
+  focusOnMessage(Number(target.convId), target.msgId ? Number(target.msgId) : null)
 }
 
 async function handleRecall(msg) {
@@ -806,7 +1302,32 @@ async function removeMember(userId) {
 
 watch(
   () => [store.activeId, store.activeMessages.length],
-  () => { scrollToBottom() }
+  () => {
+    if (pendingFocusMsgId) return
+    scrollToBottom()
+  }
+)
+
+// 全局消息提醒点击后，若已在 IM 页则通过 focusTarget 触发定位
+watch(
+  () => store.focusTarget,
+  (target) => {
+    if (target?.convId) {
+      handleFocusTarget(target)
+      store.focusTarget = null
+    }
+  }
+)
+
+// 路由 query 变化（如从其他页面点击提醒跳转）
+watch(
+  () => [route.query.conv, route.query.msg],
+  async ([conv, msg]) => {
+    const convId = Number(conv)
+    if (!convId || Number.isNaN(convId)) return
+    const msgId = Number(msg)
+    await focusOnMessage(convId, msgId && !Number.isNaN(msgId) ? msgId : null)
+  }
 )
 
 onMounted(async () => {
@@ -819,13 +1340,9 @@ onMounted(async () => {
   }
   store.loadContacts()
   const convId = Number(route.query.conv)
+  const msgId = Number(route.query.msg)
   if (convId && !Number.isNaN(convId)) {
-    const conv = store.conversations.find(c => c.id === convId)
-    if (conv) selectConversation(conv)
-    else {
-      await store.openConversation(convId)
-      mobileChatOpen.value = true
-    }
+    await focusOnMessage(convId, msgId && !Number.isNaN(msgId) ? msgId : null)
   }
   const shareId = Number(route.query.share)
   if (shareId && !Number.isNaN(shareId)) {
@@ -835,6 +1352,9 @@ onMounted(async () => {
 
 onUnmounted(() => {
   convMenu.visible = false
+  if (recording.value) stopRecording(true)
+  stopVoice()
+  if (focusHighlightTimer) clearTimeout(focusHighlightTimer)
 })
 </script>
 
@@ -1060,6 +1580,7 @@ onUnmounted(() => {
   font-size: 14px;
 }
 .im-msg-avatar.mine { background: #e8f8e8; color: #67c23a; }
+.im-msg-avatar img { width: 100%; height: 100%; object-fit: cover; border-radius: 50%; display: block; }
 .im-msg-body { max-width: 68%; display: flex; flex-direction: column; }
 .im-msg-row.mine .im-msg-body { align-items: flex-end; }
 .im-msg-sender { font-size: 12px; color: #909399; margin-bottom: 3px; }
@@ -1079,8 +1600,119 @@ onUnmounted(() => {
   border-color: #b3e0ff;
 }
 .im-msg-bubble.ai { background: #f4f0ff; border-color: #ddd2ff; }
-.im-msg-bubble.share, .im-msg-bubble.forward_bundle { padding: 0; background: transparent; border: none; }
+.im-msg-bubble.share, .im-msg-bubble.forward_bundle, .im-msg-bubble.file, .im-msg-bubble.voice {
+  padding: 0;
+  background: transparent;
+  border: none;
+}
 .im-msg-text { white-space: pre-wrap; }
+.im-mention {
+  color: #409eff;
+  font-weight: 600;
+}
+.im-mention-me {
+  color: #e6a23c;
+  background: rgba(230, 162, 60, 0.14);
+  padding: 0 3px;
+  border-radius: 4px;
+}
+.im-msg-row.mentioned .im-msg-bubble {
+  border-color: #f3c26b;
+  box-shadow: 0 0 0 2px rgba(243, 194, 107, 0.25);
+}
+.im-msg-row.im-msg-flash {
+  animation: imMsgFlash 1.2s ease;
+}
+@keyframes imMsgFlash {
+  0% { background: rgba(64, 158, 255, 0.25); }
+  100% { background: transparent; }
+}
+
+/* 文件消息 */
+.im-file-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 240px;
+  background: #fff;
+  border: 1px solid #e4e7ed;
+  border-radius: 10px;
+  padding: 10px 12px;
+  cursor: pointer;
+  transition: box-shadow 0.15s;
+  white-space: normal;
+}
+.im-file-card:hover { box-shadow: 0 3px 12px rgba(0, 0, 0, 0.1); }
+.im-file-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 8px;
+  background: #eef4ff;
+  color: #409eff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 18px;
+  flex-shrink: 0;
+}
+.im-file-info { flex: 1; min-width: 0; }
+.im-file-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: #303133;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.im-file-meta { font-size: 11px; color: #909399; margin-top: 2px; }
+.im-file-dl { color: #909399; font-size: 13px; flex-shrink: 0; }
+
+/* 语音消息 */
+.im-voice-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 12px;
+  background: #fff;
+  border: 1px solid #e4e7ed;
+  border-radius: 10px;
+  cursor: pointer;
+  color: #409eff;
+  box-sizing: border-box;
+  white-space: nowrap;
+  transition: background 0.15s;
+}
+.im-voice-card:hover { background: #f3f8ff; }
+.im-voice-card.playing { background: #e8f2ff; border-color: #b3d8ff; }
+.im-voice-wave {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 16px;
+  flex: 1;
+}
+.im-voice-wave i {
+  display: inline-block;
+  width: 2px;
+  background: #409eff;
+  border-radius: 1px;
+  height: 6px;
+}
+.im-voice-wave i:nth-child(2) { height: 12px; }
+.im-voice-wave i:nth-child(3) { height: 16px; }
+.im-voice-wave i:nth-child(4) { height: 10px; }
+.im-voice-wave i:nth-child(5) { height: 7px; }
+.im-voice-card.playing .im-voice-wave i { animation: imVoiceWave 0.8s ease-in-out infinite; }
+.im-voice-card.playing .im-voice-wave i:nth-child(2) { animation-delay: 0.15s; }
+.im-voice-card.playing .im-voice-wave i:nth-child(3) { animation-delay: 0.3s; }
+.im-voice-card.playing .im-voice-wave i:nth-child(4) { animation-delay: 0.45s; }
+.im-voice-card.playing .im-voice-wave i:nth-child(5) { animation-delay: 0.6s; }
+@keyframes imVoiceWave {
+  0%, 100% { transform: scaleY(0.5); }
+  50% { transform: scaleY(1); }
+}
+.im-voice-duration { font-size: 12px; color: #606266; }
 .im-msg-time { font-size: 11px; color: #b0b3b8; margin-top: 3px; }
 .im-msg-ops {
   display: none;
@@ -1135,10 +1767,57 @@ onUnmounted(() => {
   flex-shrink: 0;
   background: #fff;
 }
-.im-composer-tools { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
-.im-composer-tip { font-size: 11px; color: #a8abb2; }
+.im-composer-tools { display: flex; align-items: center; justify-content: flex-start; gap: 2px; margin-bottom: 4px; min-height: 28px; }
+.im-composer-tip { font-size: 11px; color: #a8abb2; margin-left: auto; }
 .im-composer-box { display: flex; gap: 8px; align-items: flex-end; }
 .im-composer-box :deep(.el-textarea) { flex: 1; }
+.im-hidden-input { display: none; }
+.im-recording-btn { color: #f56c6c !important; }
+.im-recording-tip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #f56c6c;
+  margin-left: 6px;
+}
+.im-recording-tip .rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f56c6c;
+  animation: recPulse 1s ease-in-out infinite;
+}
+@keyframes recPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.75); }
+}
+.im-emoji-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 2px;
+}
+.im-emoji-item {
+  border: none;
+  background: transparent;
+  font-size: 20px;
+  line-height: 1;
+  padding: 5px 0;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.im-emoji-item:hover { background: #f0f4ff; }
+.im-mention-picker { max-height: 240px; overflow-y: auto; }
+.im-mention-picker-title { font-size: 12px; color: #909399; margin-bottom: 6px; }
+.im-mention-all, .im-mention-item {
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+  color: #303133;
+}
+.im-mention-all:hover, .im-mention-item:hover { background: #f0f4ff; color: #409eff; }
+.im-mention-all { color: #409eff; font-weight: 500; }
 
 .im-empty-main {
   flex: 1;
