@@ -39,7 +39,31 @@ export const useImStore = defineStore('im', () => {
   const focusTarget = ref(null)
 
   let baseTitle = ''
+  let notifyStorageKey = null
   const notifiedMessageIds = new Set()
+  const NOTIFY_STORAGE_PREFIX = 'im_pending_notifications:'
+
+  function persistNotifications() {
+    if (!notifyStorageKey) return
+    try {
+      localStorage.setItem(notifyStorageKey, JSON.stringify(notifications.value))
+    } catch {}
+  }
+
+  function restoreNotifications(userId) {
+    notifyStorageKey = userId ? `${NOTIFY_STORAGE_PREFIX}${userId}` : null
+    if (!notifyStorageKey) return
+    try {
+      const raw = localStorage.getItem(notifyStorageKey)
+      const list = raw ? JSON.parse(raw) : []
+      if (Array.isArray(list)) {
+        notifications.value = list.filter(n => n && n.messageId && n.convId).slice(0, 50)
+        notifications.value.forEach(n => notifiedMessageIds.add(n.messageId))
+      }
+    } catch {
+      notifications.value = []
+    }
+  }
 
   const activeConversation = computed(() =>
     conversations.value.find(c => c.id === activeId.value) || null
@@ -142,6 +166,7 @@ export const useImStore = defineStore('im', () => {
     await markRead(convId, lastId)
     if (notifications.value.some(n => n.convId === convId)) {
       notifications.value = notifications.value.filter(n => n.convId !== convId)
+      persistNotifications()
     }
   }
 
@@ -317,6 +342,7 @@ export const useImStore = defineStore('im', () => {
   async function deleteMessage(messageId, permanent = false) {
     await api.im.deleteMessage(messageId, permanent)
     notifications.value = notifications.value.filter(n => n.messageId !== messageId)
+    persistNotifications()
     Object.keys(messagesMap.value).forEach(convId => {
       const list = messagesMap.value[convId] || []
       messagesMap.value = { ...messagesMap.value, [convId]: list.filter(m => m.id !== messageId) }
@@ -385,6 +411,7 @@ export const useImStore = defineStore('im', () => {
       createdAt: msg.created_at || new Date().toISOString(),
     }
     notifications.value = [item, ...notifications.value].slice(0, 50)
+    persistNotifications()
     if (kind === 'private' || kind === 'mention') {
       emitPetEvent('im_notify', item)
     }
@@ -392,10 +419,15 @@ export const useImStore = defineStore('im', () => {
 
   function dismissNotification(id) {
     notifications.value = notifications.value.filter(n => n.id !== id)
+    persistNotifications()
   }
 
-  function clearNotifications() {
+  async function clearNotifications() {
     notifications.value = []
+    persistNotifications()
+    // 全部已读同时将会话未读进度推进到最新，避免下次登录再次弹出
+    const unreadConvs = conversations.value.filter(c => c.unread_count > 0)
+    await Promise.all(unreadConvs.map(c => markRead(c.id, c.last_message?.id || 0)))
   }
 
   function jumpToMessage(convId, msgId) {
@@ -537,12 +569,21 @@ export const useImStore = defineStore('im', () => {
         return
       }
       started = true
+      restoreNotifications(s.current_user_id)
       try {
         const res = await api.im.poll({ init: 1, active_conversation_id: activeId.value || undefined })
         if (seq !== runSeq) return
         const data = res.data || {}
         cursor.value = data.cursor || 0
         setConversations(data.conversations || [])
+        // 清理已读/已退出会话的旧提醒，仅保留仍未处理的提醒
+        const convMap = new Map(conversations.value.map(c => [c.id, c]))
+        notifications.value = notifications.value.filter(n => {
+          const c = convMap.get(n.convId)
+          return c && (c.unread_count || 0) > 0
+        })
+        persistNotifications()
+        handleIncomingMessages(data.messages || [])
       } catch {}
       if (seq !== runSeq) return
       initialized.value = true
@@ -583,6 +624,7 @@ export const useImStore = defineStore('im', () => {
     cursor.value = 0
     unreadTotal.value = 0
     notifications.value = []
+    notifyStorageKey = null
     focusTarget.value = null
     notifiedMessageIds.clear()
     updateTitle()

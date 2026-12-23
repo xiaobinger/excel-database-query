@@ -620,6 +620,21 @@ class ImService:
             messages = ImService.serialize_messages(rows, user_id)
             if rows:
                 latest_id = max(latest_id, rows[-1].id)
+        elif conv_ids and init and after_id == 0:
+            # 登录初始化时返回未读的他人消息，用于前端恢复/弹出未处理的消息提醒
+            unread_conds = [
+                (ImMessage.conversation_id == m.conversation_id)
+                & (ImMessage.id > (m.last_read_message_id or 0))
+                for m in member_rows
+            ]
+            query = ImService._visible_messages_query(user_id).filter(
+                or_(*unread_conds),
+                ImMessage.msg_type != 'system',
+                or_(ImMessage.sender_id.is_(None), ImMessage.sender_id != user_id),
+            ).order_by(ImMessage.id.desc())
+            rows = list(reversed(query.limit(200).all()))
+            messages = ImService.serialize_messages(rows, user_id)
+            has_more = len(rows) >= 200
 
         conversations = ImService.list_conversations(user_id)
         unread_total = sum(c['unread_count'] for c in conversations)
