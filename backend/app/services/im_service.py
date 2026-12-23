@@ -122,6 +122,93 @@ class ImService:
         return conv
 
     @staticmethod
+    def get_or_create_system_conversation(user_id):
+        pair_key = f'system:{int(user_id)}'
+        conv = ImConversation.query.filter_by(pair_key=pair_key).first()
+        if conv:
+            return conv
+        conv = ImConversation(
+            type='system', name='系统通知', pair_key=pair_key,
+            last_message_at=datetime.utcnow(),
+        )
+        db.session.add(conv)
+        db.session.flush()
+        db.session.add(ImConversationMember(conversation_id=conv.id, user_id=int(user_id), role='member'))
+        db.session.commit()
+        return conv
+
+    @staticmethod
+    def send_system_notification(user_id, title, content, payload=None):
+        """向用户发送内部系统通知（写入该用户的系统通知会话）。"""
+        conv = ImService.get_or_create_system_conversation(user_id)
+        body = f'【{title}】\n{content}' if title else content
+        full_payload = {'system_notify': True}
+        if payload:
+            full_payload.update(payload)
+        return ImService.create_message(
+            conv, None, '系统通知', 'text', body, full_payload, commit=True
+        )
+
+    @staticmethod
+    def _notification_preview(msg_type, content, payload, burn_seconds):
+        if burn_seconds:
+            return '[阅后即焚消息]'
+        if msg_type == 'share':
+            return content or '[分享]'
+        if msg_type == 'file':
+            name = (payload or {}).get('name') or ''
+            return f'[文件] {name}' if name else '[文件]'
+        if msg_type == 'voice':
+            return '[语音消息]'
+        if msg_type == 'forward_bundle':
+            return '[合并转发消息]'
+        text = (content or '').strip().replace('\n', ' ')
+        return text[:200] + ('...' if len(text) > 200 else '')
+
+    @staticmethod
+    def _notify_im_dingtalk(conv_id, conv_type, conv_name, msg_id, sender_id, sender_name,
+                            msg_type, content, payload, burn_seconds):
+        if conv_type not in ('private', 'group') or not sender_id:
+            return False
+        if not get_system_flag('im_dingtalk_notify_enabled', False):
+            return False
+        target_ids = []
+        if conv_type == 'private':
+            rows = ImConversationMember.query.filter_by(conversation_id=conv_id).all()
+            target_ids = [r.user_id for r in rows if r.user_id != sender_id]
+        else:
+            payload = payload or {}
+            mention_ids = []
+            for item in payload.get('mentions') or []:
+                if isinstance(item, dict) and item.get('id'):
+                    try:
+                        mention_ids.append(int(item['id']))
+                    except (TypeError, ValueError):
+                        continue
+            if payload.get('mention_all'):
+                rows = ImConversationMember.query.filter_by(conversation_id=conv_id).all()
+                mention_ids = [r.user_id for r in rows if r.user_id != sender_id]
+            target_ids = [uid for uid in dict.fromkeys(mention_ids) if uid != sender_id]
+        if not target_ids:
+            return False
+        users = User.query.filter(User.id.in_(target_ids)).all()
+        phones = list(dict.fromkeys(
+            (u.phone or '').strip() for u in users if (u.phone or '').strip()
+        ))
+        if not phones:
+            return False
+        preview = ImService._notification_preview(msg_type, content, payload, burn_seconds)
+        if conv_type == 'private':
+            title = f'新私信：{sender_name}'
+            text = f'### {title}\n\n**发送人**：{sender_name}\n\n**内容**：{preview}\n\n请登录系统查看内部消息。'
+        else:
+            title = f'群聊 @ 提醒：{conv_name or "群聊"}'
+            text = f'### {title}\n\n**群聊**：{conv_name or "群聊"}\n\n**发送人**：{sender_name}\n\n**内容**：{preview}'
+        text += '\n\n' + ' '.join(f'@{p}' for p in phones)
+        from app.services import dingtalk_service
+        return dingtalk_service.send_dingtalk_markdown(title, text, at_mobiles=phones)
+
+    @staticmethod
     def create_group(owner_id, name, member_ids):
         member_ids = [int(m) for m in (member_ids or []) if str(m).isdigit()]
         member_ids = [m for m in dict.fromkeys(member_ids) if m != int(owner_id)]
@@ -264,13 +351,17 @@ class ImService:
         member_map = {m.user_id: m for m in rows}
         text = content or ''
         lower = text.lower()
-        mention_all = ('@all' in lower) or ('@所有人' in text)
+        raw_mention_all = ('@all' in lower) or ('@所有人' in text)
+        # 仅群主和群管理员可以 @所有人，普通成员输入 @所有人 不触发全体提及。
+        mention_all = raw_mention_all and ImService._is_group_manager(member_map.get(sender_id))
         mentioned = []
         for u in users:
             if mention_all:
                 mentioned.append({'id': u.id, 'name': member_map[u.id].nickname or _display_name(u)})
                 continue
             names = [member_map[u.id].nickname, u.display_name, u.username]
+            if raw_mention_all and not mention_all:
+                continue
             if any(n and (f'@{str(n).lower()}') in lower for n in names):
                 mentioned.append({'id': u.id, 'name': member_map[u.id].nickname or _display_name(u)})
         if not mentioned:
@@ -314,7 +405,10 @@ class ImService:
             'announcement_pinned': bool(conv.announcement_pinned),
             'announcement_at': beijing_isoformat(conv.announcement_at),
             'announcement_by': conv.announcement_by,
-            'title': (conv.name if conv.type == 'group' else (peer['display_name'] if peer else '未知用户')),
+            'title': (
+                '系统通知' if conv.type == 'system'
+                else (conv.name if conv.type == 'group' else (peer['display_name'] if peer else '未知用户'))
+            ),
             'peer': peer,
             'member_count': len(members),
             'members': [
@@ -393,6 +487,9 @@ class ImService:
             mentions = ImService._resolve_mentions(conv, sender_id, content or '')
             if mentions:
                 merged_payload.update(mentions)
+        conv_id = conv.id
+        conv_type = conv.type
+        conv_name = conv.name or ''
         msg = ImMessage(
             conversation_id=conv.id,
             sender_id=sender_id,
@@ -423,8 +520,17 @@ class ImService:
                 sender_member.last_read_message_id = max(
                     sender_member.last_read_message_id or 0, msg.id
                 )
+        msg_id = msg.id
         if commit:
             db.session.commit()
+            if sender_id:
+                try:
+                    ImService._notify_im_dingtalk(
+                        conv_id, conv_type, conv_name, msg_id, sender_id, sender_name,
+                        msg_type or 'text', content or '', merged_payload, burn_seconds,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    current_app.logger.warning('IM 钉钉通知发送失败: %s', exc)
         return msg
 
     @staticmethod

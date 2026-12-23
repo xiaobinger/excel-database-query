@@ -48,6 +48,14 @@
               <el-switch v-model="dingtalkForm.dingtalk_enabled" active-text="是" inactive-text="否" />
               <span style="margin-left: 12px; color: #909399; font-size: 12px">关闭后所有钉钉通知将被跳过</span>
             </el-form-item>
+            <el-form-item label="工单内部通知">
+              <el-switch v-model="dingtalkForm.ticket_internal_notify_enabled" active-text="是" inactive-text="否" />
+              <span style="margin-left: 12px; color: #909399; font-size: 12px">开启后工单指派/已处理/完成/重启通知将同时通过内部通知（系统通知会话）发送</span>
+            </el-form-item>
+            <el-form-item label="内部消息通知">
+              <el-switch v-model="dingtalkForm.im_dingtalk_notify_enabled" active-text="是" inactive-text="否" />
+              <span style="margin-left: 12px; color: #909399; font-size: 12px">开启后私信接收人、群聊被 @ 成员填写了手机号时，将通过钉钉 webhook @提醒</span>
+            </el-form-item>
             <el-form-item label="Webhook 地址">
               <el-input v-model="dingtalkForm.dingtalk_webhook_url" placeholder="https://oapi.dingtalk.com/robot/send?access_token=xxx" />
             </el-form-item>
@@ -853,6 +861,8 @@ const emailForm = reactive({
 // 钉钉通知配置
 const dingtalkForm = reactive({
   dingtalk_enabled: false,
+  ticket_internal_notify_enabled: false,
+  im_dingtalk_notify_enabled: false,
   dingtalk_webhook_url: '',
   dingtalk_secret: '',
   dingtalk_template_assign: '',
@@ -1012,7 +1022,7 @@ async function fetchConfig() {
         }
       }
       if (key && key in dingtalkForm) {
-        if (key === 'dingtalk_enabled') {
+        if (['dingtalk_enabled', 'ticket_internal_notify_enabled', 'im_dingtalk_notify_enabled'].includes(key)) {
           dingtalkForm[key] = value === true || value === 'true' || value === '1'
         } else {
           dingtalkForm[key] = value ?? ''
@@ -1097,6 +1107,8 @@ async function handleSaveDingtalk() {
   try {
     const items = [
       { key: 'dingtalk_enabled', value: dingtalkForm.dingtalk_enabled ? 'true' : 'false' },
+      { key: 'ticket_internal_notify_enabled', value: dingtalkForm.ticket_internal_notify_enabled ? 'true' : 'false' },
+      { key: 'im_dingtalk_notify_enabled', value: dingtalkForm.im_dingtalk_notify_enabled ? 'true' : 'false' },
       { key: 'dingtalk_webhook_url', value: dingtalkForm.dingtalk_webhook_url || '' },
       { key: 'dingtalk_template_assign', value: dingtalkForm.dingtalk_template_assign || '' },
       { key: 'dingtalk_template_processed', value: dingtalkForm.dingtalk_template_processed || '' },

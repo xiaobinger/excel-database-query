@@ -87,6 +87,9 @@
                   <template v-if="store.activeConversation.type === 'group'">
                     群聊 · {{ store.activeConversation.member_count }} 人
                   </template>
+                  <template v-else-if="store.activeConversation.type === 'system'">
+                    系统通知
+                  </template>
                   <template v-else>
                     {{ store.activeConversation.peer?.online ? '在线' : '离线' }}
                     <span v-if="store.activeConversation.peer?.starred" class="star-tag">★ 星标</span>
@@ -323,7 +326,7 @@
                   </template>
                   <div class="im-mention-picker">
                     <div class="im-mention-picker-title">选择要提醒的成员</div>
-                    <div class="im-mention-all" @click="insertMention('所有人')">
+                    <div v-if="store.activeConversation.can_manage_group" class="im-mention-all" @click="insertMention('所有人')">
                       <i class="fas fa-bullhorn"></i> 所有人
                     </div>
                     <div
@@ -400,14 +403,14 @@
               <div class="im-composer-box">
                 <el-input
                   v-model="draft"
-                  :disabled="activeMuted"
+                  :disabled="activeMuted || isSystemNotify"
                   type="textarea"
                   :rows="3"
                   resize="none"
-                  :placeholder="activeMuted ? '您已被禁言' : composerPlaceholder"
+                  :placeholder="isSystemNotify ? '系统通知会话不支持回复' : (activeMuted ? '您已被禁言' : composerPlaceholder)"
                   @keydown="onComposerKeydown"
                 />
-                <el-button type="primary" :loading="store.sending" :disabled="activeMuted || !draft.trim()" @click="sendDraft">
+                <el-button type="primary" :loading="store.sending" :disabled="activeMuted || isSystemNotify || !draft.trim()" @click="sendDraft">
                   <i class="fas fa-paper-plane"></i> 发送
                 </el-button>
               </div>
@@ -702,6 +705,7 @@ const currentUser = computed(() => appStore.user || {})
 const currentUserId = computed(() => currentUser.value.id || store.settings.current_user_id || null)
 const myAvatar = computed(() => store.settings.current_user_avatar || currentUser.value.avatar || '')
 const isSystemAdmin = computed(() => !!store.settings.current_user_is_admin || !!currentUser.value.is_admin || !!currentUser.value.role?.is_admin)
+const isSystemNotify = computed(() => store.activeConversation?.type === 'system')
 const activeMuted = computed(() => {
   const conv = store.activeConversation
   if (!conv || conv.type !== 'group') return false

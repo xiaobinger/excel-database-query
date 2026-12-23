@@ -355,6 +355,8 @@ def im_send_message(conv_id):
     conv = ImService.get_conversation_for_user(conv_id, g.user.id)
     if not conv:
         return _err('会话不存在或无权访问', 404)
+    if conv.type == 'system':
+        return _err('系统通知会话不支持发送消息')
     try:
         ImService.assert_can_speak(conv, g.user.id)
     except PermissionError as exc:

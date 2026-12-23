@@ -140,6 +140,24 @@ def _render_template(template: str, context: dict) -> str:
         return template
 
 
+def _send_ticket_internal(user, title: str, content: str) -> bool:
+    """工单通知勾选内部通知时，向对应用户发送内部系统通知。"""
+    if not user:
+        return False
+    from app.services.chat_share_service import get_system_flag
+    if not get_system_flag('ticket_internal_notify_enabled', False):
+        return False
+    try:
+        from app.services.im_service import ImService
+        ImService.send_system_notification(
+            user.id, title, content, payload={'ticket_notify': True},
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('工单内部通知发送失败: %s', exc)
+        return False
+
+
 def notify_ticket_assigned(ticket) -> bool:
     """工单指派通知：通知指派人
 
@@ -167,6 +185,8 @@ def notify_ticket_assigned(ticket) -> bool:
     template = tpl_row.config_value if tpl_row and tpl_row.config_value else DEFAULT_TEMPLATES['assign']
 
     text = _render_template(template, context)
+    title = f'工单提醒: {ticket.title[:30]}'
+    internal_sent = _send_ticket_internal(assignee, title, text)
 
     # @指派人手机号
     at_mobiles = []
@@ -175,8 +195,7 @@ def notify_ticket_assigned(ticket) -> bool:
         # 在文本末尾追加 @手机号（钉钉要求文本中也要有 @手机号 才能高亮）
         text += f"\n\n@{assignee.phone}"
 
-    title = f'工单提醒: {ticket.title[:30]}'
-    return send_dingtalk_markdown(title, text, at_mobiles=at_mobiles)
+    return bool(send_dingtalk_markdown(title, text, at_mobiles=at_mobiles) or internal_sent)
 
 
 def _get_assignee_name(ticket) -> str:
@@ -208,14 +227,15 @@ def notify_ticket_processed(ticket) -> bool:
     template = tpl_row.config_value if tpl_row and tpl_row.config_value else DEFAULT_TEMPLATES['processed']
 
     text = _render_template(template, context)
+    title = f'工单待核实: {ticket.title[:30]}'
+    internal_sent = _send_ticket_internal(creator, title, text)
 
     at_mobiles = []
     if creator.phone:
         at_mobiles.append(creator.phone)
         text += f"\n\n@{creator.phone}"
 
-    title = f'工单待核实: {ticket.title[:30]}'
-    return send_dingtalk_markdown(title, text, at_mobiles=at_mobiles)
+    return bool(send_dingtalk_markdown(title, text, at_mobiles=at_mobiles) or internal_sent)
 
 
 def notify_ticket_completed(ticket) -> bool:
@@ -244,6 +264,8 @@ def notify_ticket_completed(ticket) -> bool:
     template = tpl_row.config_value if tpl_row and tpl_row.config_value else DEFAULT_TEMPLATES['complete']
 
     text = _render_template(template, context)
+    title = f'工单完成: {ticket.title[:30]}'
+    internal_sent = _send_ticket_internal(creator, title, text)
 
     # @提交人手机号
     at_mobiles = []
@@ -251,8 +273,7 @@ def notify_ticket_completed(ticket) -> bool:
         at_mobiles.append(creator.phone)
         text += f"\n\n@{creator.phone}"
 
-    title = f'工单完成: {ticket.title[:30]}'
-    return send_dingtalk_markdown(title, text, at_mobiles=at_mobiles)
+    return bool(send_dingtalk_markdown(title, text, at_mobiles=at_mobiles) or internal_sent)
 
 
 def notify_ticket_restarted(ticket, admin_name: str) -> bool:
@@ -280,10 +301,12 @@ def notify_ticket_restarted(ticket, admin_name: str) -> bool:
         f"\n该工单已被管理员重启，请重新处理。"
     )
 
+    title = f'工单重启: {ticket.title[:30]}'
+    internal_sent = _send_ticket_internal(assignee, title, text)
+
     at_mobiles = []
     if assignee.phone:
         at_mobiles.append(assignee.phone)
         text += f"\n\n@{assignee.phone}"
 
-    title = f'工单重启: {ticket.title[:30]}'
-    return send_dingtalk_markdown(title, text, at_mobiles=at_mobiles)
+    return bool(send_dingtalk_markdown(title, text, at_mobiles=at_mobiles) or internal_sent)
