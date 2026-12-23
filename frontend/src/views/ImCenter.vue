@@ -147,7 +147,7 @@
                   </el-button>
                 </el-tooltip>
                 <el-button v-if="store.activeConversation.type === 'group'" text size="small" @click="openMemberDialog">
-                  <i class="fas fa-user-friends"></i> 成员
+                  <i class="fas fa-cog"></i> 群设置
                 </el-button>
                 <button class="im-mobile-btn" @click="openContactsTab"><i class="fas fa-address-book"></i></button>
               </div>
