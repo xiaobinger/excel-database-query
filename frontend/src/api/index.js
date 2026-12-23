@@ -486,6 +486,7 @@ const im = {
   muteMember: (id, uid, data) => http.post(`/im/conversations/${id}/members/${uid}/mute`, data),
   leaveGroup: (id, transferTo) => http.post(`/im/conversations/${id}/leave`, { transfer_to: transferTo || null }),
   disbandGroup: (id) => http.delete(`/im/conversations/${id}`),
+  deleteConversation: (id) => http.delete(`/im/conversations/${id}`),
   transferGroup: (id, targetId) => http.put(`/im/conversations/${id}/owner`, { target_id: targetId }),
   updateAnnouncement: (id, data) => http.put(`/im/conversations/${id}/announcement`, data),
   saveGroupBot: (id, data) => http.put(`/im/conversations/${id}/bot`, data),

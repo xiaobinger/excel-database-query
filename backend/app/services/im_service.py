@@ -6,7 +6,7 @@ import threading
 import uuid
 
 from flask import current_app
-from sqlalchemy import or_, func
+from sqlalchemy import or_, and_, func
 
 from app import db
 from app.models.im import (
@@ -66,6 +66,18 @@ class ImService:
             ImMessageHidden.user_id == user_id
         )
         return ImMessage.query.filter(~ImMessage.id.in_(hidden))
+
+    @staticmethod
+    def _member_visibility_filter(member_rows):
+        """按成员的会话清除水位过滤消息：删除私聊后旧消息不再可见。"""
+        conds = [
+            and_(
+                ImMessage.conversation_id == m.conversation_id,
+                ImMessage.id > (m.cleared_before_id or 0),
+            )
+            for m in member_rows
+        ]
+        return or_(*conds) if conds else None
 
     @staticmethod
     def _is_group_manager(member):
@@ -384,14 +396,16 @@ class ImService:
             peer_ids = [uid for uid in member_user_ids if uid != viewer.id]
             peer_user = User.query.get(peer_ids[0]) if peer_ids else None
             peer = _serialize_user_brief(peer_user, online_map, star_ids)
+        cleared_before = member.cleared_before_id or 0
         unread = ImService._visible_messages_query(viewer.id).filter(
             ImMessage.conversation_id == conv.id,
-            ImMessage.id > (member.last_read_message_id or 0),
+            ImMessage.id > max(member.last_read_message_id or 0, cleared_before),
             or_(ImMessage.sender_id != viewer.id, ImMessage.sender_id.is_(None)),
             ImMessage.msg_type != 'system',
         ).count()
         last_message = ImService._visible_messages_query(viewer.id).filter(
-            ImMessage.conversation_id == conv.id
+            ImMessage.conversation_id == conv.id,
+            ImMessage.id > cleared_before,
         ).order_by(ImMessage.id.desc()).first()
         member_users = {
             u.id: u for u in User.query.filter(User.id.in_(member_user_ids)).all()
@@ -437,7 +451,9 @@ class ImService:
                 for m in members
             ] if conv.type == 'group' else [],
             'last_message': ImService._preview_message(last_message),
-            'last_message_at': beijing_isoformat(conv.last_message_at),
+            'last_message_at': beijing_isoformat(
+                last_message.created_at if last_message else conv.last_message_at
+            ),
             'unread_count': unread,
             'is_pinned': bool(member.is_pinned),
             'is_muted': bool(member.is_muted),
@@ -449,7 +465,7 @@ class ImService:
 
     @staticmethod
     def list_conversations(user_id, with_details=True):
-        members = ImConversationMember.query.filter_by(user_id=user_id).all()
+        members = ImConversationMember.query.filter_by(user_id=user_id, is_hidden=False).all()
         if not members:
             return []
         member_map = {m.conversation_id: m for m in members}
@@ -522,6 +538,10 @@ class ImService:
                 msg.expire_at = datetime.utcnow() + timedelta(seconds=seconds)
         db.session.add(msg)
         db.session.flush()
+        # 私聊会话被某成员删除后，有新消息到达时恢复显示（历史已清除的消息仍不可见）
+        ImConversationMember.query.filter_by(
+            conversation_id=conv.id, is_hidden=True
+        ).update({'is_hidden': False}, synchronize_session=False)
         conv.last_message_id = msg.id
         conv.last_message_at = msg.created_at or datetime.utcnow()
         if sender_id:
@@ -623,12 +643,15 @@ class ImService:
         messages = []
         has_more = False
         last_returned_id = 0
+        visibility_filter = ImService._member_visibility_filter(member_rows)
         if conv_ids and not init:
             query = ImService._visible_messages_query(user_id).filter(
                 ImMessage.conversation_id.in_(conv_ids),
                 ImMessage.id > after_id,
-            ).order_by(ImMessage.id.asc())
-            rows = query.limit(201).all()
+            )
+            if visibility_filter is not None:
+                query = query.filter(visibility_filter)
+            rows = query.order_by(ImMessage.id.asc()).limit(201).all()
             has_more = len(rows) > 200
             rows = rows[:200]
             messages = ImService.serialize_messages(rows, user_id)
@@ -637,8 +660,10 @@ class ImService:
         elif conv_ids and init and after_id == 0:
             # 登录初始化时返回未读的他人消息，用于前端恢复/弹出未处理的消息提醒
             unread_conds = [
-                (ImMessage.conversation_id == m.conversation_id)
-                & (ImMessage.id > (m.last_read_message_id or 0))
+                and_(
+                    ImMessage.conversation_id == m.conversation_id,
+                    ImMessage.id > max(m.last_read_message_id or 0, m.cleared_before_id or 0),
+                )
                 for m in member_rows
             ]
             query = ImService._visible_messages_query(user_id).filter(
@@ -722,13 +747,17 @@ class ImService:
         conv_ids = [m.conversation_id for m in member_rows]
         if not conv_ids:
             return []
-        rows = ImService._visible_messages_query(user_id).filter(
+        query = ImService._visible_messages_query(user_id).filter(
             ImMessage.conversation_id.in_(conv_ids),
             ImMessage.is_recalled == False,  # noqa: E712
             ImMessage.msg_type != 'system',
             or_(ImMessage.expire_at.is_(None), ImMessage.expire_at > datetime.utcnow()),
             ImMessage.content.ilike(f'%{q}%'),
-        ).order_by(ImMessage.id.desc()).limit(limit).all()
+        )
+        visibility_filter = ImService._member_visibility_filter(member_rows)
+        if visibility_filter is not None:
+            query = query.filter(visibility_filter)
+        rows = query.order_by(ImMessage.id.desc()).limit(limit).all()
         conv_map = {
             c.id: c for c in ImConversation.query.filter(
                 ImConversation.id.in_(list({r.conversation_id for r in rows}))
@@ -812,14 +841,22 @@ class ImService:
             ).all()
         }
         source_rows = [m for m in source_rows if m.id not in hidden_ids]
+        # 校验用户对这些消息所在会话的访问权限，并过滤已随私聊会话清除的历史消息
+        member_cache = {}
+        filtered_rows = []
+        for msg in source_rows:
+            if msg.conversation_id not in member_cache:
+                member_cache[msg.conversation_id] = ImConversationMember.query.filter_by(
+                    conversation_id=msg.conversation_id, user_id=user.id
+                ).first()
+            member = member_cache[msg.conversation_id]
+            if not member:
+                raise PermissionError('无权转发该消息')
+            if msg.id > (member.cleared_before_id or 0):
+                filtered_rows.append(msg)
+        source_rows = filtered_rows
         if not source_rows:
             raise ValueError('消息不存在')
-        # 校验用户对这些消息所在会话的访问权限
-        for msg in source_rows:
-            if not ImConversationMember.query.filter_by(
-                conversation_id=msg.conversation_id, user_id=user.id
-            ).first():
-                raise PermissionError('无权转发该消息')
         if any(m.is_recalled or m.is_expired() or m.burn_seconds for m in source_rows):
             raise ValueError('已撤回、已过期或阅后即焚的消息不可转发')
 
@@ -1117,6 +1154,26 @@ class ImService:
             action += '并置顶'
         ImService.create_message(conv, None, '系统', 'system', f'{_display_name(user)} {action}')
         return conv
+
+    @staticmethod
+    def delete_conversation_for_user(conv_id, user):
+        """私聊会话左滑删除：仅对当前用户隐藏，并清除此前全部消息对其的可见性。"""
+        conv = ImConversation.query.get(conv_id)
+        if not conv:
+            raise ValueError('会话不存在')
+        member = ImService.get_member(conv_id, user.id)
+        if not member:
+            raise PermissionError('无权操作该会话')
+        if conv.type != 'private':
+            raise ValueError('仅支持删除私聊会话')
+        latest_id = db.session.query(func.max(ImMessage.id)).filter(
+            ImMessage.conversation_id == conv_id
+        ).scalar() or 0
+        member.cleared_before_id = max(member.cleared_before_id or 0, latest_id)
+        member.last_read_message_id = max(member.last_read_message_id or 0, latest_id)
+        member.is_hidden = True
+        db.session.commit()
+        return True
 
     @staticmethod
     def delete_message_for_user(message_id, user):

@@ -205,7 +205,11 @@ def im_leave_group(conv_id):
 def im_disband_group(conv_id):
     try:
         assert_can_use_im(g.user)
-        ImService.disband_group(conv_id, g.user)
+        conv = ImService.get_conversation_for_user(conv_id, g.user.id)
+        if conv and conv.type == 'private':
+            ImService.delete_conversation_for_user(conv_id, g.user)
+        else:
+            ImService.disband_group(conv_id, g.user)
         return jsonify({'success': True})
     except ValueError as exc:
         return _err(str(exc))
@@ -326,8 +330,13 @@ def im_messages(conv_id):
     conv = ImService.get_conversation_for_user(conv_id, g.user.id)
     if not conv:
         return _err('会话不存在或无权访问', 404)
+    member = ImService.get_member(conv_id, g.user.id)
+    cleared_before = (member.cleared_before_id or 0) if member else 0
     limit = min(max(int(request.args.get('limit', 30) or 30), 1), 100)
-    query = ImService._visible_messages_query(g.user.id).filter(ImMessage.conversation_id == conv_id)
+    query = ImService._visible_messages_query(g.user.id).filter(
+        ImMessage.conversation_id == conv_id,
+        ImMessage.id > cleared_before,
+    )
     before_id = request.args.get('before_id')
     if before_id and str(before_id).isdigit():
         query = query.filter(ImMessage.id < int(before_id))

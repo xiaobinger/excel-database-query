@@ -52,6 +52,8 @@ class ImConversationMember(db.Model):
     admin_muted = db.Column(db.Boolean, default=False, comment='是否被永久禁言')
     mute_until = db.Column(db.DateTime, nullable=True, comment='限时禁言截止时间')
     last_read_message_id = db.Column(db.Integer, default=0)
+    cleared_before_id = db.Column(db.Integer, default=0, nullable=False, comment='删除私聊会话时已清除的消息ID水位，之后仅展示新消息')
+    is_hidden = db.Column(db.Boolean, default=False, nullable=False, comment='私聊会话是否对当前成员隐藏，收到新消息后恢复')
     is_pinned = db.Column(db.Boolean, default=False)
     is_muted = db.Column(db.Boolean, default=False)
     joined_at = db.Column(db.DateTime, default=datetime.utcnow)

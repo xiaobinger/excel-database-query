@@ -58,32 +58,53 @@
               <div
                 v-for="conv in store.conversations"
                 :key="conv.id"
-                class="im-conv-item"
-                :class="{ active: conv.id === store.activeId, pinned: conv.is_pinned }"
-                @click="selectConversation(conv)"
-                @contextmenu.prevent="openConvMenu($event, conv)"
+                class="im-conv-swipe"
+                :class="{ open: swipedConvId === conv.id }"
               >
+                <button
+                  v-if="conv.type === 'private'"
+                  type="button"
+                  class="im-conv-delete-btn"
+                  @click.stop="confirmDeleteConversation(conv)"
+                >删除</button>
                 <div
-                  class="im-avatar"
-                  :class="conv.type"
-                  @contextmenu.prevent.stop="conv.type === 'private' && conv.peer && openUserCard(conv.peer, $event)"
+                  class="im-conv-item"
+                  :class="{
+                    active: conv.id === store.activeId,
+                    pinned: conv.is_pinned,
+                    swipable: conv.type === 'private',
+                    dragging: swipeState.convId === conv.id && swipeState.moved,
+                  }"
+                  :style="convSwipeStyle(conv)"
+                  @click="onConvClick(conv)"
+                  @contextmenu.prevent="openConvMenu($event, conv)"
+                  @pointerdown="onConvPointerDown($event, conv)"
+                  @pointermove="onConvPointerMove($event, conv)"
+                  @pointerup="onConvPointerUp($event, conv)"
+                  @pointercancel="onConvPointerCancel($event, conv)"
                 >
-                  <img v-if="conv.type === 'private' && conv.peer?.avatar" :src="`/api/auth/avatar/${conv.peer.avatar}`" alt="" />
-                  <i v-else :class="conv.type === 'group' ? 'fas fa-users' : 'fas fa-user'"></i>
-                  <span v-if="conv.type === 'private' && conv.peer?.online" class="online-dot"></span>
-                </div>
-                <div class="im-conv-main">
-                  <div class="im-conv-top">
-                    <span class="im-conv-name">
-                      <i v-if="conv.is_muted" class="fas fa-bell-slash muted-icon" title="免打扰"></i>
-                      <i v-if="conv.is_pinned" class="fas fa-thumbtack pin-icon" title="已置顶"></i>
-                      {{ conv.title }}
-                    </span>
-                    <span class="im-conv-time">{{ shortTime(conv.last_message?.created_at || conv.last_message_at) }}</span>
+                  <div
+                    class="im-avatar"
+                    :class="conv.type"
+                    @contextmenu.prevent.stop="conv.type === 'private' && conv.peer && openUserCard(conv.peer, $event)"
+                  >
+                    <img v-if="conv.type === 'private' && conv.peer?.avatar" :src="`/api/auth/avatar/${conv.peer.avatar}`" alt="" />
+                    <i v-else :class="conv.type === 'group' ? 'fas fa-users' : 'fas fa-user'"></i>
+                    <span v-if="conv.type === 'private' && conv.peer?.online" class="online-dot"></span>
                   </div>
-                  <div class="im-conv-bottom">
-                    <span class="im-conv-preview">{{ previewText(conv) }}</span>
-                    <span v-if="conv.unread_count" class="im-unread">{{ conv.unread_count > 99 ? '99+' : conv.unread_count }}</span>
+                  <div class="im-conv-main">
+                    <div class="im-conv-top">
+                      <span class="im-conv-name">
+                        <i v-if="conv.is_muted" class="fas fa-bell-slash muted-icon" title="免打扰"></i>
+                        <i v-if="conv.is_pinned" class="fas fa-thumbtack pin-icon" title="已置顶"></i>
+                        {{ conv.title }}
+                      </span>
+                      <span class="im-conv-time">{{ shortTime(conv.last_message?.created_at || conv.last_message_at) }}</span>
+                    </div>
+                    <div class="im-conv-bottom">
+                      <span class="im-conv-preview">{{ previewText(conv) }}</span>
+                      <span v-if="conv.unread_count" class="im-unread">{{ conv.unread_count > 99 ? '99+' : conv.unread_count }}</span>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -574,6 +595,9 @@
             <button type="button" class="danger" @click="ctxLeaveGroup">退出群聊</button>
             <button v-if="convMenu.conv?.my_role === 'owner'" type="button" class="danger" @click="ctxDisbandGroup">解散群聊</button>
           </template>
+          <template v-else-if="convMenu.conv?.type === 'private'">
+            <button type="button" class="danger" @click="ctxDeleteConversation">删除会话</button>
+          </template>
         </div>
       </Teleport>
 
@@ -903,6 +927,124 @@ const messageScrollRef = ref(null)
 
 const convMenu = reactive({ visible: false, x: 0, y: 0, conv: null })
 const profileCard = reactive({ visible: false, user: null })
+
+// 会话列表左滑删除（仅私聊）：删除仅对自己不可见
+const CONV_SWIPE_WIDTH = 72
+const swipedConvId = ref(null)
+const swipeState = reactive({
+  convId: null, pointerId: null, startX: 0, startY: 0,
+  baseOffset: 0, offset: 0, direction: null, moved: false,
+})
+let suppressConvClickId = null
+let suppressConvClickUntil = 0
+
+function convSwipeStyle(conv) {
+  if (conv.type !== 'private') return {}
+  const offset = swipeState.convId === conv.id
+    ? swipeState.offset
+    : (swipedConvId.value === conv.id ? -CONV_SWIPE_WIDTH : 0)
+  return { transform: `translateX(${offset}px)` }
+}
+
+function closeConvSwipe() {
+  swipedConvId.value = null
+}
+
+function onConvPointerDown(e, conv) {
+  if (conv.type !== 'private') return
+  if (e.pointerType === 'mouse' && e.button !== 0) return
+  if (swipedConvId.value && swipedConvId.value !== conv.id) {
+    swipedConvId.value = null
+  }
+  const base = swipedConvId.value === conv.id ? -CONV_SWIPE_WIDTH : 0
+  Object.assign(swipeState, {
+    convId: conv.id,
+    pointerId: e.pointerId,
+    startX: e.clientX,
+    startY: e.clientY,
+    baseOffset: base,
+    offset: base,
+    direction: null,
+    moved: false,
+  })
+  try { e.currentTarget.setPointerCapture?.(e.pointerId) } catch {}
+}
+
+function onConvPointerMove(e, conv) {
+  if (swipeState.convId !== conv.id || swipeState.pointerId !== e.pointerId) return
+  const dx = e.clientX - swipeState.startX
+  const dy = e.clientY - swipeState.startY
+  if (!swipeState.direction) {
+    if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return
+    if (Math.abs(dy) > Math.abs(dx)) {
+      // 纵向滚动时放弃本次横向手势
+      swipeState.convId = null
+      swipeState.pointerId = null
+      return
+    }
+    swipeState.direction = 'horizontal'
+  }
+  if (e.cancelable) e.preventDefault()
+  swipeState.moved = true
+  swipeState.offset = Math.min(0, Math.max(-CONV_SWIPE_WIDTH, swipeState.baseOffset + dx))
+}
+
+function finishConvPointer(e, conv, cancelled) {
+  if (swipeState.convId !== conv.id || swipeState.pointerId !== e.pointerId) return
+  if (swipeState.direction === 'horizontal') {
+    const offset = swipeState.offset
+    if (!cancelled && offset <= -CONV_SWIPE_WIDTH / 3) {
+      swipedConvId.value = conv.id
+    } else if (offset > -CONV_SWIPE_WIDTH / 3) {
+      swipedConvId.value = null
+    }
+    if (swipeState.moved) {
+      suppressConvClickId = conv.id
+      suppressConvClickUntil = Date.now() + 350
+    }
+  }
+  swipeState.convId = null
+  swipeState.pointerId = null
+  swipeState.direction = null
+}
+
+function onConvPointerUp(e, conv) { finishConvPointer(e, conv, false) }
+function onConvPointerCancel(e, conv) { finishConvPointer(e, conv, true) }
+
+function onConvClick(conv) {
+  if (suppressConvClickId === conv.id && Date.now() < suppressConvClickUntil) {
+    suppressConvClickId = null
+    return
+  }
+  if (swipedConvId.value === conv.id) {
+    swipedConvId.value = null
+    return
+  }
+  if (swipedConvId.value) {
+    swipedConvId.value = null
+    return
+  }
+  selectConversation(conv)
+}
+
+async function confirmDeleteConversation(conv) {
+  if (!conv || conv.type !== 'private') return
+  closeConvSwipe()
+  try {
+    await ElMessageBox.confirm(
+      '删除后仅您自己不可见，对方的消息列表中不受影响。对方再发来新消息时该会话会重新出现，且只显示新消息。确定删除吗？',
+      '删除私聊会话',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
+    )
+    const wasActive = store.activeId === conv.id
+    await store.deleteConversation(conv.id)
+    if (wasActive) {
+      mobileChatOpen.value = false
+      exitSelectMode()
+    }
+    ElMessage.success('已删除，仅自己不可见')
+  } catch {}
+}
 
 function openContactsTab() {
   sidebarTab.value = 'contacts'
@@ -1238,9 +1380,17 @@ async function toggleConvField(field) {
 }
 
 function openConvMenu(e, conv) {
+  closeConvSwipe()
   const x = Math.min(e.clientX, window.innerWidth - 170)
-  const y = Math.min(e.clientY, window.innerHeight - (conv.type === 'group' ? 300 : 100))
+  const y = Math.min(e.clientY, window.innerHeight - (conv.type === 'group' ? 300 : 150))
   Object.assign(convMenu, { visible: true, x: Math.max(8, x), y: Math.max(8, y), conv })
+}
+
+async function ctxDeleteConversation() {
+  const conv = convMenu.conv
+  convMenu.visible = false
+  if (!conv || conv.type !== 'private') return
+  await confirmDeleteConversation(conv)
 }
 
 async function ctxTogglePin() {
@@ -2157,6 +2307,19 @@ async function ctxDisbandGroup() {
 }
 
 watch(
+  () => store.conversations.map(c => c.id).join(','),
+  () => {
+    if (swipedConvId.value && !store.conversations.some(c => c.id === swipedConvId.value)) {
+      swipedConvId.value = null
+    }
+    if (swipeState.convId && !store.conversations.some(c => c.id === swipeState.convId)) {
+      swipeState.convId = null
+      swipeState.pointerId = null
+    }
+  }
+)
+
+watch(
   () => [store.activeId, store.activeMessages.length],
   () => {
     if (pendingFocusMsgId) return
@@ -2331,14 +2494,46 @@ onUnmounted(() => {
 }
 .im-search-row { padding: 10px 12px 6px; }
 .im-conv-list { flex: 1; overflow-y: auto; padding: 4px 6px 10px; }
+.im-conv-swipe {
+  position: relative;
+  overflow: hidden;
+  border-radius: 8px;
+  background: #fff;
+}
+.im-conv-delete-btn {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 72px;
+  border: none;
+  padding: 0;
+  background: #f56c6c;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  z-index: 0;
+}
+.im-conv-delete-btn:hover { background: #e35b5b; }
 .im-conv-item {
+  position: relative;
+  z-index: 1;
   display: flex;
   gap: 10px;
   padding: 10px 8px;
   border-radius: 8px;
   cursor: pointer;
-  transition: background 0.15s;
+  background: #fff;
+  transition: background 0.15s, transform 0.18s ease;
 }
+.im-conv-item.swipable {
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  will-change: transform;
+}
+.im-conv-item.dragging { transition: none; }
 .im-conv-item:hover { background: #eef2f7; }
 .im-conv-item.active { background: #e6f4ff; }
 .im-avatar {

@@ -78,9 +78,32 @@ export const useImStore = defineStore('im', () => {
     document.title = unreadTotal.value > 0 ? `(${unreadTotal.value}) ${baseTitle}` : baseTitle
   }
 
+  function purgeConversationCache(convIds) {
+    if (!convIds.length) return
+    const removed = new Set(convIds)
+    const msgMap = { ...messagesMap.value }
+    const moreMap = { ...hasMoreMap.value }
+    convIds.forEach(id => {
+      delete msgMap[id]
+      delete moreMap[id]
+    })
+    messagesMap.value = msgMap
+    hasMoreMap.value = moreMap
+    if (notifications.value.some(n => removed.has(n.convId))) {
+      notifications.value = notifications.value.filter(n => !removed.has(n.convId))
+      persistNotifications()
+    }
+  }
+
   function setConversations(list) {
-    conversations.value = Array.isArray(list) ? list : []
-    if (activeId.value && !conversations.value.some(c => c.id === activeId.value)) {
+    const next = Array.isArray(list) ? list : []
+    const nextIds = new Set(next.map(c => c.id))
+    const removedIds = conversations.value
+      .map(c => c.id)
+      .filter(id => !nextIds.has(id))
+    conversations.value = next
+    if (removedIds.length) purgeConversationCache(removedIds)
+    if (activeId.value && !nextIds.has(activeId.value)) {
       activeId.value = null
     }
     unreadTotal.value = conversations.value.reduce((sum, c) => sum + (c.unread_count || 0), 0)
@@ -343,7 +366,20 @@ export const useImStore = defineStore('im', () => {
   async function disbandGroup(convId) {
     await api.im.disbandGroup(convId)
     conversations.value = conversations.value.filter(c => c.id !== convId)
+    purgeConversationCache([convId])
     if (activeId.value === convId) activeId.value = null
+    unreadTotal.value = conversations.value.reduce((sum, c) => sum + (c.unread_count || 0), 0)
+    updateTitle()
+  }
+
+  // 私聊会话仅对自己删除：服务端隐藏会话并屏蔽此前消息，对方发新消息后会话恢复且只显示新消息
+  async function deleteConversation(convId) {
+    await api.im.deleteConversation(convId)
+    conversations.value = conversations.value.filter(c => c.id !== convId)
+    purgeConversationCache([convId])
+    if (activeId.value === convId) activeId.value = null
+    unreadTotal.value = conversations.value.reduce((sum, c) => sum + (c.unread_count || 0), 0)
+    updateTitle()
   }
 
   async function saveGroupBot(convId, data) {
@@ -721,7 +757,7 @@ export const useImStore = defineStore('im', () => {
     openConversation, loadMessages, loadOlderMessages, markRead,
     sendMessage, recallMessage, deleteMessage, forwardMessages, addMembers, removeMember,
     setMemberRole, muteMember, updateAnnouncement, transferGroup, leaveGroup,
-    disbandGroup, saveGroupBot, removeGroupBot,
+    disbandGroup, deleteConversation, saveGroupBot, removeGroupBot,
     searchMessages, pollOnce, start, stop, restart,
   }
 })
