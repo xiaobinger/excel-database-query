@@ -2076,9 +2076,11 @@ class SystemTaskService:
 
         resp_data_mapped = resp_data
         mapping_info = ''
+        mapping_summary = ''
         response_mapping = system_task.get_response_mapping()
         if response_mapping and isinstance(resp_data, dict):
             resp_data_mapped, mapping_info, is_business_success = SystemTaskService._apply_response_mapping(resp_data, response_mapping)
+            mapping_summary = SystemTaskService._build_mapping_summary(resp_data, response_mapping)
             if is_business_success is True:
                 is_success = True
             elif is_business_success is False:
@@ -2092,6 +2094,7 @@ class SystemTaskService:
             'response_raw': resp_data if isinstance(resp_data, (dict, list)) else resp_text,
             'mapping_applied': bool(mapping_info),
             'mapping_info': mapping_info,
+            'mapping_summary': mapping_summary,
             'response_headers': resp_headers,
             'success': is_success,
         }
@@ -2380,6 +2383,7 @@ class SystemTaskService:
     def execute_api_sync(system_task: SystemTask, params_values: Dict[str, Any], user_id: int = None) -> Dict[str, Any]:
         """同步执行API类型系统任务，直接返回执行结果（用于AI自动执行场景）
 
+        复用 `_execute_api` 的统一执行链路，保证直连与SSH跳板机远程执行行为一致。
         会创建SystemTaskExecution记录，使执行结果进入执行历史。
         """
         if not system_task.api_url:
@@ -2400,200 +2404,58 @@ class SystemTaskService:
         db.session.add(execution)
         db.session.commit()
 
-        # 解析参数来源（SQL脚本 / API任务），条件不满足时当前任务标记为跳过
         try:
-            params_values = SystemTaskService._resolve_runtime_params(execution, system_task, params_values)
-        except ParamSourceConditionNotMet as exc:
-            SystemTaskService._mark_execution_skipped(execution, exc.reason, exc.meta)
+            SystemTaskService._execute_api(execution, system_task, params_values)
+        except Exception as exc:
+            detail = str(exc) or exc.__class__.__name__
+            db.session.rollback()
+            try:
+                failed = SystemTaskExecution.query.filter_by(execution_id=execution_id).first()
+                if failed and failed.status not in ('completed', 'skipped'):
+                    failed.status = 'failed'
+                    failed.error_message = detail
+                    failed.completed_at = datetime.utcnow()
+                    failed.add_log(f'执行失败: {detail}', 'error')
+                    db.session.commit()
+                    update_execution_progress(execution_id, 100, '执行失败', 'error')
+            except Exception:
+                db.session.rollback()
+            return {
+                'error': detail,
+                'success': False,
+                'auto_executed': True,
+                'execution_id': execution_id,
+            }
+
+        execution = SystemTaskExecution.query.filter_by(execution_id=execution_id).first() or execution
+        result_data = execution.get_result_data() or {}
+        if execution.status == 'skipped' or result_data.get('skipped'):
+            reason = result_data.get('skip_reason') or execution.error_message or ''
             return {
                 'success': False,
                 'skipped': True,
-                'skip_reason': exc.reason,
-                'error': exc.reason,
-                'message': exc.reason,
+                'skip_reason': reason,
+                'error': reason,
+                'message': reason,
                 'auto_executed': True,
                 'execution_id': execution_id,
             }
 
-        url = (system_task.api_url or '').strip()
-        method = (system_task.api_method or 'POST').upper()
-        headers = system_task.get_api_headers()
-        timeout = system_task.api_timeout or 30
-
-        # Prepare params and body
-        request_params = dict(params_values) if params_values else {}
-        body = system_task.api_body or ''
-
-        # 已用于URL/body占位符替换的参数名集合（这些参数不应再作为query/form重复附加）
-        used_param_keys = set()
-
-        # Replace placeholders in body/url/headers {{param}} / {{函数表达式}}
-        body = render_placeholder_text(body, params_values or {}, used_param_keys)
-        url = render_placeholder_text(url, params_values or {}, used_param_keys)
-        headers = {
-            k: render_placeholder_text(v, params_values or {}, used_param_keys)
-            for k, v in headers.items()
+        success = bool(result_data.get('success', execution.status == 'completed'))
+        return {
+            'status_code': result_data.get('status_code'),
+            'request': result_data.get('request'),
+            'response': result_data.get('response'),
+            'response_raw': result_data.get('response_raw'),
+            'mapping_applied': result_data.get('mapping_applied', False),
+            'mapping_info': result_data.get('mapping_info', ''),
+            'mapping_summary': result_data.get('mapping_summary', ''),
+            'elapsed': result_data.get('elapsed'),
+            'success': success,
+            'auto_executed': True,
+            'execution_id': execution_id,
+            'error': '' if success else (execution.error_message or ''),
         }
-
-        # 加签密钥支持参数占位符（如 {{app_secret}}），解析后参与签名
-        sign_key_template = system_task.sign_key or ''
-        sign_secret = SystemTaskService._resolve_sign_secret(
-            sign_key_template, params_values, used_param_keys
-        )
-
-        # 从request_params中移除已用于URL/body替换的参数，避免重复附加
-        for key in used_param_keys:
-            request_params.pop(key, None)
-
-        # Signing（参考 buildCurl 签名算法）
-        if system_task.sign_enabled and sign_secret:
-            sign_name = system_task.sign_param_name or 'sign'
-            sign = SystemTaskService._compute_sign(
-                request_params, body, headers,
-                sign_secret, system_task.sign_method,
-                sign_param_name=sign_name
-            )
-            append_type = system_task.sign_append_type or 'query'
-
-            if append_type == 'query':
-                separator = '&' if '?' in url else '?'
-                url = f"{url}{separator}{sign_name}={sign}"
-            elif append_type == 'body':
-                try:
-                    body_obj = json.loads(body) if body else {}
-                    if isinstance(body_obj, dict):
-                        body_obj[sign_name] = sign
-                        body = json.dumps(body_obj, ensure_ascii=False)
-                except (json.JSONDecodeError, TypeError):
-                    if 'application/x-www-form-urlencoded' in headers.get('Content-Type', ''):
-                        body = f"{body}&{sign_name}={sign}" if body else f"{sign_name}={sign}"
-            elif append_type == 'header':
-                headers[sign_name] = sign
-
-        # Parse body for JSON content-type
-        request_body = body
-        if headers.get('Content-Type', '').startswith('application/json') and body:
-            try:
-                request_body = json.loads(body)
-            except (json.JSONDecodeError, TypeError):
-                pass
-
-        # 如果body为空但有params，且是JSON请求，将params作为JSON body发送
-        if not body and request_params and headers.get('Content-Type', '').startswith('application/json'):
-            request_body = request_params
-            request_params = {}  # 避免参数重复
-
-        # 记录实际请求信息（占位符替换与加签后的最终请求），完整返回给调用方（含AI）
-        request_info = {
-            'method': method,
-            'url': url,
-            'headers': dict(headers),
-            'request_params': request_params,
-            'request_body': request_body,
-        }
-
-        # Make request
-        try:
-            if method == 'GET':
-                resp = requests.get(url, headers=headers, params=request_params, timeout=timeout)
-            elif method == 'POST':
-                if isinstance(request_body, dict):
-                    resp = requests.post(url, headers=headers, json=request_body, timeout=timeout)
-                elif request_body:
-                    resp = requests.post(url, headers=headers, data=request_body, timeout=timeout)
-                elif request_params:
-                    # body为空且有params，作为form data发送
-                    resp = requests.post(url, headers=headers, data=request_params, timeout=timeout)
-                else:
-                    resp = requests.post(url, headers=headers, timeout=timeout)
-            elif method == 'PUT':
-                if isinstance(request_body, dict):
-                    resp = requests.put(url, headers=headers, json=request_body, timeout=timeout)
-                elif request_body:
-                    resp = requests.put(url, headers=headers, data=request_body, timeout=timeout)
-                elif request_params:
-                    # body为空且有params，作为form data发送
-                    resp = requests.put(url, headers=headers, data=request_params, timeout=timeout)
-                else:
-                    resp = requests.put(url, headers=headers, timeout=timeout)
-            elif method == 'DELETE':
-                # DELETE通常用query params，但若有body则用body
-                if isinstance(request_body, dict):
-                    resp = requests.delete(url, headers=headers, json=request_body, timeout=timeout)
-                elif request_body:
-                    resp = requests.delete(url, headers=headers, data=request_body, timeout=timeout)
-                else:
-                    resp = requests.delete(url, headers=headers, params=request_params, timeout=timeout)
-            else:
-                return {'error': f'不支持的HTTP方法: {method}', 'success': False}
-
-            # Try to parse response as JSON
-            try:
-                resp_data = resp.json()
-                resp_text = json.dumps(resp_data, ensure_ascii=False)
-            except (json.JSONDecodeError, ValueError):
-                resp_data = resp.text
-                resp_text = resp.text
-
-            is_success = 200 <= resp.status_code < 300
-
-            # 应用响应字段映射
-            resp_data_mapped = resp_data
-            mapping_info = ''
-            mapping_summary = ''
-            response_mapping = system_task.get_response_mapping()
-            if response_mapping and isinstance(resp_data, dict):
-                resp_data_mapped, mapping_info, is_business_success = SystemTaskService._apply_response_mapping(resp_data, response_mapping)
-                mapping_summary = SystemTaskService._build_mapping_summary(resp_data, response_mapping)
-                if is_business_success is True:
-                    is_success = True
-                elif is_business_success is False:
-                    is_success = False
-
-            # 更新执行记录
-            execution.status = 'completed' if is_success else 'failed'
-            execution.progress = 100
-            execution.completed_at = datetime.utcnow()
-            if not is_success and mapping_info:
-                execution.error_message = mapping_info
-            execution.set_result_data({
-                'status_code': resp.status_code,
-                'request': request_info,
-                'response': resp_data_mapped if isinstance(resp_data_mapped, (dict, list)) else resp_text,
-                'response_raw': resp_data if isinstance(resp_data, (dict, list)) else resp_text,
-                'mapping_applied': bool(mapping_info),
-                'mapping_summary': mapping_summary,
-            })
-            execution.add_log(f'API请求完成，状态码: {resp.status_code}', 'info' if is_success else 'error')
-            db.session.commit()
-
-            return {
-                'status_code': resp.status_code,
-                'request': request_info,
-                'response': resp_data_mapped if isinstance(resp_data_mapped, (dict, list)) else resp_text,
-                'response_raw': resp_data if isinstance(resp_data, (dict, list)) else resp_text,
-                'mapping_applied': bool(mapping_info),
-                'mapping_info': mapping_info,
-                'mapping_summary': mapping_summary,
-                'success': is_success,
-                'auto_executed': True,
-                'execution_id': execution_id,
-            }
-
-        except requests.exceptions.Timeout as e:
-            execution.status = 'failed'
-            execution.error_message = f'API请求超时({timeout}秒)'
-            execution.completed_at = datetime.utcnow()
-            execution.add_log(f'API请求超时({timeout}秒)', 'error')
-            db.session.commit()
-            return {'error': f'API请求超时({timeout}秒)', 'success': False}
-        except requests.exceptions.RequestException as e:
-            execution.status = 'failed'
-            execution.error_message = f'API请求失败: {str(e)}'
-            execution.completed_at = datetime.utcnow()
-            execution.add_log(f'API请求失败: {str(e)}', 'error')
-            db.session.commit()
-            return {'error': f'API请求失败: {str(e)}', 'success': False}
 
     @staticmethod
     def execute_script_sync(system_task: SystemTask, params_values: Dict[str, Any], user_id: int = None) -> Dict[str, Any]:
