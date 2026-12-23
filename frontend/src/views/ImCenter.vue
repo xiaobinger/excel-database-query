@@ -734,6 +734,14 @@
           <el-form-item label="机器人名称"><el-input v-model="botForm.name" maxlength="40" placeholder="例如：小智" /></el-form-item>
           <el-form-item label="性格特征"><el-input v-model="botForm.personality" type="textarea" :rows="2" maxlength="500" placeholder="例如：热情、严谨、乐于助人" /></el-form-item>
           <el-form-item label="说话风格"><el-input v-model="botForm.speaking_style" type="textarea" :rows="2" maxlength="500" placeholder="例如：简洁自然，偶尔幽默，使用中文" /></el-form-item>
+          <el-form-item label="使用模型">
+            <div class="im-bot-cap">
+              <el-select v-model="botForm.model_config_id" clearable filterable placeholder="不指定（跟随系统模型路由策略）" style="width: 100%">
+                <el-option v-for="m in botModels" :key="m.id" :label="`${m.name}（${m.model_name}）`" :value="m.id" />
+              </el-select>
+              <div class="im-bot-field-tip">不指定时保持现状走系统模型路由策略；指定后机器人固定使用该模型，若该模型不可用则自动回退系统路由</div>
+            </div>
+          </el-form-item>
           <el-form-item label="启用工具">
             <div class="im-bot-cap">
               <el-checkbox-group v-model="botForm.enabled_tools" class="im-bot-tool-group">
@@ -2022,6 +2030,7 @@ const botDialogVisible = ref(false)
 const savingBot = ref(false)
 const botSkills = ref([])
 const botMcpServers = ref([])
+const botModels = ref([])
 // 可选内置工具（名称与后端 AI_TOOLS 定义一致）
 const botToolOptions = [
   { name: 'list_export_options', label: '列出导出选项' },
@@ -2050,7 +2059,7 @@ const botToolOptions = [
 const botForm = reactive({
   name: 'AI 助手', personality: '', speaking_style: '', proactive_enabled: false,
   proactive_probability: 20, cooldown_minutes: 10,
-  enabled_tools: [], mcp_server_ids: [], skill_ids: [],
+  enabled_tools: [], mcp_server_ids: [], skill_ids: [], model_config_id: null,
 })
 
 function loadBotCapabilities() {
@@ -2059,6 +2068,9 @@ function loadBotCapabilities() {
   }).catch(() => {})
   api.mcp.list().then(res => {
     botMcpServers.value = (res.data || []).filter(s => s.is_active)
+  }).catch(() => {})
+  api.ai.getConfigs().then(res => {
+    botModels.value = (res.data || []).filter(m => m.is_active)
   }).catch(() => {})
 }
 
@@ -2071,6 +2083,7 @@ function openBotDialog() {
     enabled_tools: [...(bot?.enabled_tools || [])],
     mcp_server_ids: [...(bot?.mcp_server_ids || [])],
     skill_ids: [...(bot?.skill_ids || [])],
+    model_config_id: bot?.model_config_id || null,
   })
   loadBotCapabilities()
   botDialogVisible.value = true

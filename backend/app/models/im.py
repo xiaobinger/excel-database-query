@@ -170,6 +170,7 @@ class ImGroupBot(db.Model):
     enabled_tools = db.Column(db.Text, comment='启用的内置AI工具名称列表JSON，空表示不启用工具')
     mcp_server_ids = db.Column(db.Text, comment='授予的MCP Server ID列表JSON')
     skill_ids = db.Column(db.Text, comment='注入的Skills ID列表JSON')
+    model_config_id = db.Column(db.Integer, comment='固定使用的AI模型配置ID，为空时走系统模型路由策略')
     last_replied_at = db.Column(db.DateTime, nullable=True)
     created_by = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
@@ -228,6 +229,7 @@ class ImGroupBot(db.Model):
             'enabled_tools': self.get_enabled_tools(),
             'mcp_server_ids': self.get_mcp_server_ids(),
             'skill_ids': self.get_skill_ids(),
+            'model_config_id': self.model_config_id or None,
             'last_replied_at': beijing_isoformat(self.last_replied_at),
             'created_by': self.created_by,
             'created_at': beijing_isoformat(self.created_at),

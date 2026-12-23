@@ -1255,6 +1255,22 @@ class ImService:
         bot.set_enabled_tools(enabled_tools)
         bot.set_mcp_server_ids(mcp_ids)
         bot.set_skill_ids(skill_ids)
+
+        # 固定模型：留空则保持系统模型路由策略；指定时校验模型存在且启用
+        raw_model_id = data.get('model_config_id')
+        if raw_model_id in (None, '', 0, '0'):
+            bot.model_config_id = None
+        else:
+            try:
+                model_config_id = int(raw_model_id)
+            except (TypeError, ValueError):
+                raise ValueError('指定模型不合法')
+            from app.models.ai_config import AiConfig
+            model_cfg = AiConfig.query.get(model_config_id)
+            if not model_cfg or not model_cfg.is_active:
+                raise ValueError('指定的模型不存在或未启用')
+            bot.model_config_id = model_config_id
+
         db.session.commit()
         return bot
 
@@ -1381,13 +1397,30 @@ class ImService:
                             '如果没有必要，请只输出 SKIP。发言保持简短，避免打断别人。'
                         )
 
+                    # 指定固定模型时仅使用该模型；未指定或模型不可用时走系统模型路由
+                    override_configs = None
+                    if bot_config.model_config_id:
+                        from app.models.ai_config import AiConfig
+                        fixed_cfg = AiConfig.query.get(bot_config.model_config_id)
+                        if fixed_cfg and fixed_cfg.is_active:
+                            override_configs = [fixed_cfg]
+                        else:
+                            try:
+                                app.logger.warning(
+                                    'IM 群机器人指定模型不可用（id=%s），回退系统模型路由',
+                                    bot_config.model_config_id,
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
+
                     reply = ''
                     if tools:
                         messages = [{'role': 'user', 'content': prompt}]
                         max_rounds = 6
                         for _ in range(max_rounds):
                             response = AiService.chat_with_failover(
-                                messages, use_tools=True, tools=tools
+                                messages, use_tools=True, tools=tools,
+                                override_configs=override_configs,
                             )
                             content_text = response.get('content') or ''
                             tool_calls = response.get('tool_calls') or []
@@ -1417,11 +1450,14 @@ class ImService:
                                     'content': result_text,
                                 })
                         if not reply:
-                            result = AiService.chat_with_failover(messages, use_tools=False)
+                            result = AiService.chat_with_failover(
+                                messages, use_tools=False, override_configs=override_configs
+                            )
                             reply = result[0] if isinstance(result, (list, tuple)) else str(result)
                     else:
                         result = AiService.chat_with_failover(
-                            [{'role': 'user', 'content': prompt}], use_tools=False
+                            [{'role': 'user', 'content': prompt}], use_tools=False,
+                            override_configs=override_configs,
                         )
                         reply = result[0] if isinstance(result, (list, tuple)) else str(result)
                     reply = (reply or '').strip()
