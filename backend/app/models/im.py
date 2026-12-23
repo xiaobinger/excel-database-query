@@ -167,10 +167,52 @@ class ImGroupBot(db.Model):
     proactive_enabled = db.Column(db.Boolean, default=False)
     proactive_probability = db.Column(db.Integer, default=20)
     cooldown_minutes = db.Column(db.Integer, default=10)
+    enabled_tools = db.Column(db.Text, comment='启用的内置AI工具名称列表JSON，空表示不启用工具')
+    mcp_server_ids = db.Column(db.Text, comment='授予的MCP Server ID列表JSON')
+    skill_ids = db.Column(db.Text, comment='注入的Skills ID列表JSON')
     last_replied_at = db.Column(db.DateTime, nullable=True)
     created_by = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    @staticmethod
+    def _load_list(value, cast=None):
+        if not value:
+            return []
+        try:
+            data = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(data, list):
+            return []
+        if cast is None:
+            return data
+        result = []
+        for item in data:
+            try:
+                result.append(cast(item))
+            except (TypeError, ValueError):
+                continue
+        return result
+
+    def get_enabled_tools(self) -> list:
+        """启用的内置工具名称列表；空列表表示不启用任何工具"""
+        return self._load_list(self.enabled_tools, str)
+
+    def set_enabled_tools(self, tools: list):
+        self.enabled_tools = json.dumps([str(t) for t in (tools or [])], ensure_ascii=False)
+
+    def get_mcp_server_ids(self) -> list:
+        return self._load_list(self.mcp_server_ids, int)
+
+    def set_mcp_server_ids(self, ids: list):
+        self.mcp_server_ids = json.dumps([int(i) for i in (ids or [])]) if ids else None
+
+    def get_skill_ids(self) -> list:
+        return self._load_list(self.skill_ids, int)
+
+    def set_skill_ids(self, ids: list):
+        self.skill_ids = json.dumps([int(i) for i in (ids or [])]) if ids else None
 
     def to_dict(self):
         return {
@@ -183,6 +225,9 @@ class ImGroupBot(db.Model):
             'proactive_enabled': bool(self.proactive_enabled),
             'proactive_probability': self.proactive_probability or 0,
             'cooldown_minutes': self.cooldown_minutes or 0,
+            'enabled_tools': self.get_enabled_tools(),
+            'mcp_server_ids': self.get_mcp_server_ids(),
+            'skill_ids': self.get_skill_ids(),
             'last_replied_at': beijing_isoformat(self.last_replied_at),
             'created_by': self.created_by,
             'created_at': beijing_isoformat(self.created_at),

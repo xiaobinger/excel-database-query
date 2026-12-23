@@ -490,11 +490,11 @@ class McpService:
         return parts[1], '__'.join(parts[2:])
 
     @staticmethod
-    def get_agent_mcp_tools(agent) -> list:
-        """获取 agent 被授予的 MCP 工具定义（OpenAI function 格式，读 tools_cache 不依赖实时连接）"""
+    def get_mcp_tools_for_server_ids(ids) -> list:
+        """按 MCP Server ID 列表获取工具定义（OpenAI function 格式，读 tools_cache）"""
         try:
             from app.models.mcp_server import McpServer
-            ids = agent.get_mcp_server_ids() if agent else []
+            ids = [int(i) for i in (ids or [])]
             if not ids:
                 return []
             servers = McpServer.query.filter(McpServer.id.in_(ids), McpServer.is_active == True).all()
@@ -516,15 +516,22 @@ class McpService:
             return tools
         except Exception:
             # 记录完整堆栈，避免真实 bug（如凭证解密失败）被伪装成「无工具」
-            logger.exception('获取Agent MCP工具失败')
+            logger.exception('获取MCP工具失败')
             return []
 
     @staticmethod
-    def call_tool_by_prefixed_name(name: str, args: dict, agent_id: int = None) -> dict:
+    def get_agent_mcp_tools(agent) -> list:
+        """获取 agent 被授予的 MCP 工具定义（OpenAI function 格式，读 tools_cache 不依赖实时连接）"""
+        ids = agent.get_mcp_server_ids() if agent else []
+        return McpService.get_mcp_tools_for_server_ids(ids)
+
+    @staticmethod
+    def call_tool_by_prefixed_name(name: str, args: dict, agent_id: int = None, allowed_server_ids=None) -> dict:
         """按 mcp__{server}__{tool} 名称调用工具（供 execute_tool_call 分发）。
 
         agent_id 不为 None 时进行授权复核：调用方 Agent 必须被授予该 server，
         防止模型幻觉/提示注入伪造 mcp__ 名称绕过授予关系。
+        allowed_server_ids 不为 None 时同样复核（用于群 AI 机器人等非 Agent 调用方）。
         """
         parsed = McpService.parse_prefixed_name(name)
         if not parsed:
@@ -543,6 +550,9 @@ class McpService:
             if not agent or server.id not in (agent.get_mcp_server_ids() or []):
                 logger.warning(f'MCP工具授权复核失败: agent_id={agent_id}, tool={name}')
                 return {'error': f'当前Agent未被授予MCP server "{server_name}"，无权调用其工具'}
+        if allowed_server_ids is not None and server.id not in allowed_server_ids:
+            logger.warning(f'MCP工具授权复核失败: allowed_server_ids={allowed_server_ids}, tool={name}')
+            return {'error': f'当前机器人未被授予MCP server "{server_name}"，无权调用其工具'}
 
         try:
             manager = McpClientManager.get_instance()

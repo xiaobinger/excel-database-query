@@ -1518,8 +1518,9 @@ class AiService:
         }
 
     @staticmethod
-    def execute_tool_call(tool_name: str, arguments_str: str, user_id: int = None, agent_id: int = None) -> dict:
-        """执行AI请求的工具调用。agent_id用于MCP工具的授权复核。"""
+    def execute_tool_call(tool_name: str, arguments_str: str, user_id: int = None, agent_id: int = None,
+                          allowed_mcp_server_ids: list = None) -> dict:
+        """执行AI请求的工具调用。agent_id / allowed_mcp_server_ids 用于MCP工具的授权复核。"""
         try:
             args = json.loads(arguments_str) if arguments_str else {}
         except json.JSONDecodeError:
@@ -1528,7 +1529,8 @@ class AiService:
         # MCP 工具（mcp__{server}__{tool}）转发到对应 MCP server（含授权复核）
         if tool_name.startswith('mcp__'):
             from app.services.mcp_service import McpService
-            return McpService.call_tool_by_prefixed_name(tool_name, args, agent_id=agent_id)
+            return McpService.call_tool_by_prefixed_name(
+                tool_name, args, agent_id=agent_id, allowed_server_ids=allowed_mcp_server_ids)
 
         if tool_name == 'list_export_options':
             return AiService._tool_list_export_options(args, user_id)

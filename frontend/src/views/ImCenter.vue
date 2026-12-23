@@ -617,11 +617,35 @@
       </el-dialog>
 
       <!-- 群 AI 机器人：仅系统超级管理员可见 -->
-      <el-dialog v-model="botDialogVisible" title="群 AI 机器人" width="600px" append-to-body>
+      <el-dialog v-model="botDialogVisible" title="群 AI 机器人" width="640px" append-to-body>
         <el-form label-width="105px">
           <el-form-item label="机器人名称"><el-input v-model="botForm.name" maxlength="40" placeholder="例如：小智" /></el-form-item>
           <el-form-item label="性格特征"><el-input v-model="botForm.personality" type="textarea" :rows="2" maxlength="500" placeholder="例如：热情、严谨、乐于助人" /></el-form-item>
           <el-form-item label="说话风格"><el-input v-model="botForm.speaking_style" type="textarea" :rows="2" maxlength="500" placeholder="例如：简洁自然，偶尔幽默，使用中文" /></el-form-item>
+          <el-form-item label="启用工具">
+            <div class="im-bot-cap">
+              <el-checkbox-group v-model="botForm.enabled_tools" class="im-bot-tool-group">
+                <el-checkbox v-for="t in botToolOptions" :key="t.name" :label="t.name">{{ t.label }}</el-checkbox>
+              </el-checkbox-group>
+              <div class="im-bot-field-tip">勾选后机器人可在群聊中调用这些内置工具（以提问成员的权限执行），未勾选则不启用工具</div>
+            </div>
+          </el-form-item>
+          <el-form-item label="Skills">
+            <div class="im-bot-cap">
+              <el-select v-model="botForm.skill_ids" multiple filterable clearable placeholder="选择要注入机器人的 Skills（可选）" style="width: 100%">
+                <el-option v-for="s in botSkills" :key="s.id" :label="s.name" :value="s.id" />
+              </el-select>
+              <div class="im-bot-field-tip">勾选的技能知识会注入机器人上下文（管理入口：AI 技能管理）</div>
+            </div>
+          </el-form-item>
+          <el-form-item label="MCP 服务">
+            <div class="im-bot-cap">
+              <el-select v-model="botForm.mcp_server_ids" multiple filterable clearable placeholder="选择要授予机器人的 MCP 服务（可选）" style="width: 100%">
+                <el-option v-for="s in botMcpServers" :key="s.id" :label="`${s.name}（${s.tools_count || 0}个工具）`" :value="s.id" />
+              </el-select>
+              <div class="im-bot-field-tip">MCP 工具会追加到机器人可用工具中（管理入口：MCP 服务）</div>
+            </div>
+          </el-form-item>
           <el-form-item label="主动参与聊天"><el-switch v-model="botForm.proactive_enabled" /></el-form-item>
           <template v-if="botForm.proactive_enabled">
             <el-form-item label="参与概率"><el-input-number v-model="botForm.proactive_probability" :min="0" :max="100" /> <span class="im-form-unit">%</span></el-form-item>
@@ -1780,10 +1804,47 @@ async function disbandCurrentGroup() {
 
 const botDialogVisible = ref(false)
 const savingBot = ref(false)
+const botSkills = ref([])
+const botMcpServers = ref([])
+// 可选内置工具（名称与后端 AI_TOOLS 定义一致）
+const botToolOptions = [
+  { name: 'list_export_options', label: '列出导出选项' },
+  { name: 'request_export', label: '执行导出' },
+  { name: 'parse_uploaded_file', label: '解析/读取上传文件' },
+  { name: 'list_query_options', label: '列出查询选项' },
+  { name: 'request_query', label: '执行查询' },
+  { name: 'list_system_tasks', label: '列出系统任务' },
+  { name: 'request_system_task', label: '执行系统任务' },
+  { name: 'list_lookup_options', label: '列出信息查询' },
+  { name: 'request_lookup', label: '执行信息查询' },
+  { name: 'fetch_url', label: '请求外部URL' },
+  { name: 'request_profit_share', label: '分润导出' },
+  { name: 'create_ticket', label: '创建工单' },
+  { name: 'list_pay_channels', label: '列出代付渠道' },
+  { name: 'request_pay_withdraw', label: '代付提现' },
+  { name: 'save_skill', label: '保存技能/规则' },
+  { name: 'send_email', label: '发送邮件' },
+  { name: 'create_file', label: '生成文件（Excel/Word/PDF/文本等）' },
+  { name: 'generate_image', label: '生成图片' },
+  { name: 'list_workflow_resources', label: '列出工作流可用资源' },
+  { name: 'create_workflow', label: '生成/创建工作流' },
+  { name: 'list_workflows', label: '列出可执行工作流' },
+  { name: 'run_workflow', label: '执行混合工作流' },
+]
 const botForm = reactive({
   name: 'AI 助手', personality: '', speaking_style: '', proactive_enabled: false,
   proactive_probability: 20, cooldown_minutes: 10,
+  enabled_tools: [], mcp_server_ids: [], skill_ids: [],
 })
+
+function loadBotCapabilities() {
+  api.ai.getSkills().then(res => {
+    botSkills.value = res.data || []
+  }).catch(() => {})
+  api.mcp.list().then(res => {
+    botMcpServers.value = (res.data || []).filter(s => s.is_active)
+  }).catch(() => {})
+}
 
 function openBotDialog() {
   const bot = store.activeConversation?.bot
@@ -1791,7 +1852,11 @@ function openBotDialog() {
     name: bot?.name || 'AI 助手', personality: bot?.personality || '', speaking_style: bot?.speaking_style || '',
     proactive_enabled: !!bot?.proactive_enabled, proactive_probability: bot?.proactive_probability ?? 20,
     cooldown_minutes: bot?.cooldown_minutes ?? 10,
+    enabled_tools: [...(bot?.enabled_tools || [])],
+    mcp_server_ids: [...(bot?.mcp_server_ids || [])],
+    skill_ids: [...(bot?.skill_ids || [])],
   })
+  loadBotCapabilities()
   botDialogVisible.value = true
 }
 
@@ -2567,6 +2632,9 @@ onUnmounted(() => {
 .im-announcement-pin { margin-top: 12px; }
 .im-form-unit { margin-left: 8px; color: #909399; }
 .im-bot-tip { padding: 10px 12px; background: #f5f7fa; color: #909399; font-size: 12px; line-height: 1.7; border-radius: 6px; }
+.im-bot-cap { width: 100%; }
+.im-bot-tool-group { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.im-bot-field-tip { font-size: 12px; color: #909399; line-height: 1.4; margin-top: 2px; }
 .im-ctx-menu button.danger { color: #f56c6c; }
 .im-bundle-list { max-height: 460px; overflow-y: auto; }
 .im-bundle-msg { padding: 10px 4px; border-bottom: 1px solid #f0f2f5; }

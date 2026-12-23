@@ -1207,6 +1207,42 @@ class ImService:
         bot.proactive_enabled = bool(data.get('proactive_enabled'))
         bot.proactive_probability = probability
         bot.cooldown_minutes = cooldown
+
+        # 能力配置：内置工具 / Skills / MCP 服务（均为勾选列表，未勾选即不启用）
+        from app.services.ai_service import AI_TOOLS
+        from app.models.mcp_server import McpServer
+        from app.models.ai_skill import AiSkill
+
+        def _raw_list(value):
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except (TypeError, ValueError):
+                    value = []
+            return value if isinstance(value, (list, tuple, set)) else []
+
+        known_tool_names = {t.get('function', {}).get('name') for t in AI_TOOLS}
+        enabled_tools = sorted({str(t) for t in _raw_list(data.get('enabled_tools')) if str(t) in known_tool_names})
+
+        def _clean_ids(value):
+            result = []
+            for item in _raw_list(value):
+                try:
+                    result.append(int(item))
+                except (TypeError, ValueError):
+                    continue
+            return sorted(set(result))
+
+        mcp_ids = _clean_ids(data.get('mcp_server_ids'))
+        if mcp_ids:
+            mcp_ids = sorted(s.id for s in McpServer.query.filter(McpServer.id.in_(mcp_ids)).all())
+        skill_ids = _clean_ids(data.get('skill_ids'))
+        if skill_ids:
+            skill_ids = sorted(s.id for s in AiSkill.query.filter(AiSkill.id.in_(skill_ids)).all())
+
+        bot.set_enabled_tools(enabled_tools)
+        bot.set_mcp_server_ids(mcp_ids)
+        bot.set_skill_ids(skill_ids)
         db.session.commit()
         return bot
 
@@ -1292,15 +1328,90 @@ class ImService:
                         + ('以下是最近的聊天上下文：\n' + '\n'.join(lines)[:5000] + '\n\n' if lines else '')
                         + f'最新消息（{trigger_sender_name}）：{content}\n'
                     )
+                    # 注入机器人勾选的 Skills
+                    skill_ids = bot_config.get_skill_ids()
+                    if skill_ids:
+                        from app.models.ai_skill import AiSkill
+                        selected_skills = AiSkill.query.filter(
+                            AiSkill.id.in_(skill_ids), AiSkill.is_active == True  # noqa: E712
+                        ).all()
+                        if selected_skills:
+                            skill_lines = ['\n## 你已掌握的技能']
+                            for skill in selected_skills:
+                                line = f'- {skill.name}' + (f'（{skill.category}）' if skill.category else '') \
+                                       + f': {skill.description or ""}'
+                                if skill.content:
+                                    content_text = skill.content if isinstance(skill.content, str) else str(skill.content)
+                                    if len(content_text) > 1000:
+                                        content_text = content_text[:1000] + '...'
+                                    line += f'\n    {content_text}'
+                                skill_lines.append(line)
+                            prompt += '\n'.join(skill_lines) + '\n'
+
+                    # 构造机器人勾选的能力工具：内置工具 + 已授予的 MCP 工具
+                    from app.services.ai_service import AI_TOOLS
+                    enabled_names = set(bot_config.get_enabled_tools() or [])
+                    mcp_ids = bot_config.get_mcp_server_ids() or []
+                    tools = [t for t in AI_TOOLS if t.get('function', {}).get('name') in enabled_names]
+                    if mcp_ids:
+                        from app.services.mcp_service import McpService
+                        tools += McpService.get_mcp_tools_for_server_ids(mcp_ids)
+                    if tools:
+                        prompt += (
+                            '\n你可以调用已授权的工具来完成任务：需要查询数据、执行导出/查询/系统任务、'
+                            '创建工单或调用外部 MCP 工具时，先调用工具获取真实结果，再基于结果用自然语言回复；'
+                            '不要编造工具结果。\n'
+                        )
+
                     if not direct:
                         prompt += (
                             '\n这是主动参与话题的机会。只有当你能补充有价值的信息、调节气氛或回应话题时才发言；'
                             '如果没有必要，请只输出 SKIP。发言保持简短，避免打断别人。'
                         )
-                    result = AiService.chat_with_failover(
-                        [{'role': 'user', 'content': prompt}], use_tools=False
-                    )
-                    reply = result[0] if isinstance(result, (list, tuple)) else str(result)
+
+                    reply = ''
+                    if tools:
+                        messages = [{'role': 'user', 'content': prompt}]
+                        max_rounds = 6
+                        for _ in range(max_rounds):
+                            response = AiService.chat_with_failover(
+                                messages, use_tools=True, tools=tools
+                            )
+                            content_text = response.get('content') or ''
+                            tool_calls = response.get('tool_calls') or []
+                            if not tool_calls:
+                                reply = content_text
+                                break
+                            messages.append({
+                                'role': 'assistant', 'content': content_text, 'tool_calls': tool_calls,
+                            })
+                            for tc in tool_calls:
+                                func = tc.get('function') or {}
+                                func_name = func.get('name') or ''
+                                func_args = func.get('arguments') or ''
+                                try:
+                                    tool_result = AiService.execute_tool_call(
+                                        func_name, func_args, trigger_sender_id,
+                                        agent_id=None, allowed_mcp_server_ids=mcp_ids,
+                                    )
+                                except Exception as tool_exc:  # noqa: BLE001
+                                    tool_result = {'error': f'工具执行失败: {tool_exc}'}
+                                result_text = json.dumps(tool_result, ensure_ascii=False, default=str)
+                                if len(result_text) > 6000:
+                                    result_text = result_text[:6000] + '...(已截断)'
+                                messages.append({
+                                    'role': 'tool',
+                                    'tool_call_id': tc.get('id') or '',
+                                    'content': result_text,
+                                })
+                        if not reply:
+                            result = AiService.chat_with_failover(messages, use_tools=False)
+                            reply = result[0] if isinstance(result, (list, tuple)) else str(result)
+                    else:
+                        result = AiService.chat_with_failover(
+                            [{'role': 'user', 'content': prompt}], use_tools=False
+                        )
+                        reply = result[0] if isinstance(result, (list, tuple)) else str(result)
                     reply = (reply or '').strip()
                     if not reply or reply.upper() == 'SKIP' or reply.startswith('SKIP\n'):
                         return
