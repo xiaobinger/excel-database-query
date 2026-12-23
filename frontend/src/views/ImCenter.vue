@@ -318,6 +318,7 @@
                   placement="top-start"
                   :width="240"
                   trigger="click"
+                  @hide="mentionTypedAt = -1"
                 >
                   <template #reference>
                     <el-button text size="small" title="@ 群成员">
@@ -402,12 +403,14 @@
               </div>
               <div class="im-composer-box">
                 <el-input
+                  ref="composerInputRef"
                   v-model="draft"
                   :disabled="activeMuted || isSystemNotify"
                   type="textarea"
                   :rows="3"
                   resize="none"
                   :placeholder="isSystemNotify ? '系统通知会话不支持回复' : (activeMuted ? '您已被禁言' : composerPlaceholder)"
+                  @input="onComposerInput"
                   @keydown="onComposerKeydown"
                 />
                 <el-button type="primary" :loading="store.sending" :disabled="activeMuted || isSystemNotify || !draft.trim()" @click="sendDraft">
@@ -742,6 +745,8 @@ const nowTick = ref(Date.now())
 let msgExpireTimer = null
 
 const draft = ref('')
+const composerInputRef = ref(null)
+const mentionTypedAt = ref(-1)
 const searchKeyword = ref('')
 const searchMode = ref(false)
 const searchResults = ref([])
@@ -1105,13 +1110,49 @@ function insertEmoji(emoji) {
   emojiVisible.value = false
 }
 
+function onComposerInput(val) {
+  const conv = store.activeConversation
+  if (!conv || conv.type !== 'group') {
+    mentionVisible.value = false
+    mentionTypedAt.value = -1
+    return
+  }
+  const el = composerInputRef.value?.textarea || composerInputRef.value?.$el?.querySelector('textarea')
+  const caret = el?.selectionStart ?? (val ? String(val).length : 0)
+  if (caret > 0 && String(val || '')[caret - 1] === '@') {
+    mentionTypedAt.value = caret - 1
+    mentionVisible.value = true
+  } else if (mentionTypedAt.value >= 0 && String(val || '')[mentionTypedAt.value] !== '@') {
+    mentionVisible.value = false
+    mentionTypedAt.value = -1
+  }
+}
+
 function insertMention(name) {
   const text = `@${name} `
-  const cur = draft.value
-  if (!cur) draft.value = text
-  else if (cur.endsWith(' ') || cur.endsWith('\n')) draft.value = cur + text
-  else draft.value = cur + ' ' + text
+  const cur = draft.value || ''
+  const typedAt = mentionTypedAt.value
+  if (typedAt >= 0 && cur[typedAt] === '@') {
+    const before = cur.slice(0, typedAt)
+    const after = cur.slice(typedAt + 1)
+    draft.value = before + text + after
+    nextTick(() => {
+      const el = composerInputRef.value?.textarea || composerInputRef.value?.$el?.querySelector('textarea')
+      if (el) {
+        const pos = before.length + text.length
+        el.focus()
+        el.setSelectionRange(pos, pos)
+      }
+    })
+  } else if (!cur) {
+    draft.value = text
+  } else if (cur.endsWith(' ') || cur.endsWith('\n')) {
+    draft.value = cur + text
+  } else {
+    draft.value = cur + ' ' + text
+  }
   mentionVisible.value = false
+  mentionTypedAt.value = -1
 }
 
 // 文件上传与发送
