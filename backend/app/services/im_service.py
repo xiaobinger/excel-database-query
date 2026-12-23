@@ -1127,11 +1127,14 @@ class ImService:
                 return False
         # 先占用冷却时间，避免连续消息并发触发多次主动回复。
         bot.last_replied_at = now
-        db.session.commit()
         app = current_app._get_current_object()
+        # commit 会过期 ORM 实例属性，必须在 commit 前提取所有后台线程需要的原始值，
+        # 避免后台线程访问请求线程绑定的 Session 触发并发操作异常。
         trigger_msg_id = msg.id
+        trigger_sender_id = msg.sender_id
         trigger_sender_name = msg.sender_name or ''
         bot_id = bot.id
+        db.session.commit()
 
         def _worker():
             try:
@@ -1156,7 +1159,7 @@ class ImService:
                     member_rows = ImConversationMember.query.filter_by(conversation_id=conv_id).all()
                     member_names = [
                         m.nickname or _display_name(User.query.get(m.user_id))
-                        for m in member_rows if m.user_id != msg.sender_id
+                        for m in member_rows if m.user_id != trigger_sender_id
                     ]
                     prompt = (
                         f'你是企业内部 IM 群聊中的 AI 机器人，名字是“{bot_config.name}”。\n'
