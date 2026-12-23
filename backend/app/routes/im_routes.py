@@ -419,12 +419,22 @@ def im_send_message(conv_id):
             return _err('合并转发内容为空')
         if not content:
             content = f'[合并转发] {len(messages)} 条消息'
+    burn_seconds = data.get('burn_seconds')
+    if burn_seconds not in (None, '', 0, '0'):
+        try:
+            burn_seconds = int(burn_seconds)
+        except (TypeError, ValueError):
+            return _err('阅后即焚时间无效')
+        if burn_seconds < 1 or burn_seconds > 2592000:
+            return _err('阅后即焚展示时间须为 1 秒至 30 天')
+    else:
+        burn_seconds = None
     sender = g.user
     sender_member = ImService.get_member(conv.id, sender.id)
     sender_name = (sender_member.nickname if sender_member and conv.type == 'group' else '') or sender.display_name or sender.username
     msg = ImService.create_message(
         conv, sender.id, sender_name, msg_type, content, payload,
-        client_uuid=data.get('client_uuid'),
+        client_uuid=data.get('client_uuid'), burn_seconds=burn_seconds,
     )
     if msg_type == 'text':
         ImService.maybe_trigger_ai_bot(conv.id, msg)

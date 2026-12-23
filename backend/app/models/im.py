@@ -73,7 +73,14 @@ class ImMessage(db.Model):
     client_uuid = db.Column(db.String(80), comment='客户端幂等ID')
     is_recalled = db.Column(db.Boolean, default=False)
     recalled_at = db.Column(db.DateTime, nullable=True)
+    burn_seconds = db.Column(db.Integer, nullable=True, comment='阅后即焚展示秒数')
+    expire_at = db.Column(db.DateTime, nullable=True, index=True, comment='阅后即焚过期时间')
     created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+
+    def is_expired(self, now=None):
+        if not self.expire_at:
+            return False
+        return (now or datetime.utcnow()) >= self.expire_at
 
     def get_payload(self):
         if self.payload:
@@ -88,7 +95,10 @@ class ImMessage(db.Model):
 
     def to_dict(self, viewer_id=None, sender_avatar=None):
         payload = self.get_payload()
+        expired = self.is_expired()
         if self.is_recalled:
+            payload = {}
+        elif expired:
             payload = {}
         data = {
             'id': self.id,
@@ -97,10 +107,13 @@ class ImMessage(db.Model):
             'sender_name': self.sender_name or '',
             'sender_avatar': sender_avatar or '',
             'msg_type': self.msg_type,
-            'content': '' if self.is_recalled else (self.content or ''),
+            'content': '' if (self.is_recalled or expired) else (self.content or ''),
             'payload': payload,
             'is_recalled': bool(self.is_recalled),
             'recalled_at': beijing_isoformat(self.recalled_at),
+            'burn_seconds': self.burn_seconds,
+            'expire_at': beijing_isoformat(self.expire_at) if self.expire_at else None,
+            'is_expired': bool(expired and not self.is_recalled),
             'created_at': beijing_isoformat(self.created_at),
         }
         if viewer_id is not None:

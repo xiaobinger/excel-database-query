@@ -14,8 +14,9 @@ from app.models.im import (
     ImMessageHidden, ImGroupBot,
 )
 from app.models.user import User
+from app.models.system_config import SystemConfig
 from app.utils.helpers import beijing_isoformat
-from app.services.chat_share_service import get_system_flag
+from app.services.chat_share_service import get_system_flag, get_system_int
 from app.services.org_scope_service import can_access_user, scope_query_filter
 
 ONLINE_THRESHOLD_SECONDS = 40
@@ -197,7 +198,13 @@ class ImService:
             return None
         if msg.is_recalled:
             return {
-                'id': msg.id, 'msg_type': 'recalled', 'content': '消息已撤回',
+                'id': msg.id, 'msg_type': 'recalled', 'content': '该消息已被撤回',
+                'sender_id': msg.sender_id, 'sender_name': msg.sender_name,
+                'created_at': beijing_isoformat(msg.created_at),
+            }
+        if msg.is_expired():
+            return {
+                'id': msg.id, 'msg_type': 'expired', 'content': '该消息已过期',
                 'sender_id': msg.sender_id, 'sender_name': msg.sender_name,
                 'created_at': beijing_isoformat(msg.created_at),
             }
@@ -215,6 +222,8 @@ class ImService:
             content = f"[语音] {int(round(float(payload.get('duration') or 0))) or 1}\""
         elif msg.msg_type == 'ai':
             content = content[:60]
+        if msg.burn_seconds:
+            content = '[阅后即焚] ' + content
         sender_avatar = ''
         if msg.sender_id:
             sender = User.query.get(msg.sender_id)
@@ -368,7 +377,7 @@ class ImService:
     # ------------------------------------------------------------------
     @staticmethod
     def create_message(conv, sender_id, sender_name, msg_type, content, payload=None,
-                       client_uuid=None, commit=True):
+                       client_uuid=None, commit=True, burn_seconds=None):
         if not isinstance(conv, ImConversation):
             conv = ImConversation.query.get(conv)
         if not conv:
@@ -394,6 +403,14 @@ class ImService:
         )
         if merged_payload:
             msg.set_payload(merged_payload)
+        if burn_seconds:
+            try:
+                seconds = int(burn_seconds)
+            except (TypeError, ValueError):
+                seconds = 0
+            if seconds > 0:
+                msg.burn_seconds = seconds
+                msg.expire_at = datetime.utcnow() + timedelta(seconds=seconds)
         db.session.add(msg)
         db.session.flush()
         conv.last_message_id = msg.id
@@ -449,6 +466,7 @@ class ImService:
         msg.is_recalled = True
         msg.recalled_at = datetime.utcnow()
         msg.payload = None
+        msg.content = ''
         db.session.commit()
         return msg
 
@@ -568,6 +586,7 @@ class ImService:
             ImMessage.conversation_id.in_(conv_ids),
             ImMessage.is_recalled == False,  # noqa: E712
             ImMessage.msg_type != 'system',
+            or_(ImMessage.expire_at.is_(None), ImMessage.expire_at > datetime.utcnow()),
             ImMessage.content.ilike(f'%{q}%'),
         ).order_by(ImMessage.id.desc()).limit(limit).all()
         conv_map = {
@@ -594,7 +613,9 @@ class ImService:
     @staticmethod
     def _sanitize_forward_payload(msg):
         if msg.is_recalled:
-            return {'msg_type': 'recalled', 'content': '消息已撤回', 'payload': {}}
+            return {'msg_type': 'recalled', 'content': '该消息已被撤回', 'payload': {}}
+        if msg.is_expired():
+            return {'msg_type': 'expired', 'content': '该消息已过期', 'payload': {}}
         payload = msg.get_payload()
         if msg.msg_type == 'share':
             payload = {
@@ -659,6 +680,8 @@ class ImService:
                 conversation_id=msg.conversation_id, user_id=user.id
             ).first():
                 raise PermissionError('无权转发该消息')
+        if any(m.is_recalled or m.is_expired() or m.burn_seconds for m in source_rows):
+            raise ValueError('已撤回、已过期或阅后即焚的消息不可转发')
 
         sender_name = _display_name(user)
         targets = []  # [(conv, ...)]
@@ -984,6 +1007,51 @@ class ImService:
         conv.last_message_at = latest.created_at if latest else datetime.utcnow()
         db.session.commit()
         return True
+
+    @staticmethod
+    def cleanup_expired_messages(retention_days=None):
+        """按管理员配置的聊天记录保留天数清理过期消息。返回清理条数。"""
+        if retention_days is None:
+            retention_days = get_system_int('im_message_retention_days', 0)
+        try:
+            days = int(retention_days or 0)
+        except (TypeError, ValueError):
+            days = 0
+        if days <= 0:
+            return 0
+        cutoff = datetime.utcnow() - timedelta(days=days)
+        old_ids = [
+            row[0] for row in db.session.query(ImMessage.id).filter(
+                ImMessage.created_at < cutoff
+            ).all()
+        ]
+        if not old_ids:
+            return 0
+        conv_ids = {
+            row[0] for row in db.session.query(ImMessage.conversation_id).filter(
+                ImMessage.id.in_(old_ids)
+            ).distinct().all()
+        }
+        chunk_size = 500
+        for i in range(0, len(old_ids), chunk_size):
+            chunk = old_ids[i:i + chunk_size]
+            ImMessageHidden.query.filter(
+                ImMessageHidden.message_id.in_(chunk)
+            ).delete(synchronize_session=False)
+            ImMessage.query.filter(
+                ImMessage.id.in_(chunk)
+            ).delete(synchronize_session=False)
+        for conv_id in conv_ids:
+            conv = ImConversation.query.get(conv_id)
+            if not conv:
+                continue
+            latest = ImMessage.query.filter_by(
+                conversation_id=conv_id
+            ).order_by(ImMessage.id.desc()).first()
+            conv.last_message_id = latest.id if latest else 0
+            conv.last_message_at = latest.created_at if latest else datetime.utcnow()
+        db.session.commit()
+        return len(old_ids)
 
     # ------------------------------------------------------------------
     # 群 AI 机器人

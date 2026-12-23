@@ -60,6 +60,7 @@ def create_app(config_name='default'):
         from app.models.workflow import Workflow, WorkflowRun, WorkflowRunNode
         from app.models.im import (
             ImConversation, ImConversationMember, ImMessage, ImPresence, ImStarContact,
+            ImMessageHidden, ImGroupBot,
         )
         from app.models.chat_share import (
             ChatShare, ChatShareDelivery, ChatShareImageLog, ChatShareExternalLog,
@@ -80,6 +81,7 @@ def create_app(config_name='default'):
     _start_auto_export_scheduler(app)
     _start_pay_flow_scheduler(app)
     _start_supervisor_monitor(app)
+    _start_im_cleanup_scheduler(app)
 
     @app.route('/api/health', methods=['GET'])
     def health_check():
@@ -365,6 +367,13 @@ def _start_pay_flow_scheduler(app):
 def _start_supervisor_monitor(app):
     from app.services.supervisor_monitor import start_supervisor_monitor
     start_supervisor_monitor(app)
+
+
+def _start_im_cleanup_scheduler(app):
+    if app.config.get('TESTING'):
+        return
+    from app.services.im_cleanup_scheduler import start_im_cleanup_scheduler
+    start_im_cleanup_scheduler(app)
 
 
 def _auto_migrate(app):

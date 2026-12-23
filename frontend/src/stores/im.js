@@ -333,7 +333,11 @@ export const useImStore = defineStore('im', () => {
   function messagePreviewText(msg, maxLen = 120) {
     if (!msg) return ''
     let preview = ''
-    if (msg.msg_type === 'share') {
+    if (msg.is_recalled || msg.msg_type === 'recalled') {
+      preview = '该消息已被撤回'
+    } else if (msg.is_expired || msg.msg_type === 'expired') {
+      preview = '该消息已过期'
+    } else if (msg.msg_type === 'share') {
       preview = `[分享] ${msg.payload?.title || 'AI 对话'}`
     } else if (msg.msg_type === 'forward_bundle') {
       preview = '[合并转发的聊天记录]'
@@ -344,6 +348,9 @@ export const useImStore = defineStore('im', () => {
       preview = `[语音] ${dur}"`
     } else {
       preview = msg.content || ''
+    }
+    if (msg.burn_seconds && !msg.is_recalled && !msg.is_expired && !preview.startsWith('[阅后即焚]')) {
+      preview = `[阅后即焚] ${preview}`
     }
     return maxLen ? preview.slice(0, maxLen) : preview
   }

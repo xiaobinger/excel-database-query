@@ -137,7 +137,7 @@
                 :key="msg.id"
                 :data-msg-id="msg.id"
                 class="im-msg-row"
-                :class="{ mine: msg.is_mine, system: msg.msg_type === 'system' || msg.msg_type === 'recalled', mentioned: msgMentionedMe(msg), 'selectable': selectMode && isSelectable(msg), 'selected': selectMode && selectedMessageIds.includes(msg.id) }"
+                :class="{ mine: msg.is_mine, system: msg.msg_type === 'system' || msg.is_recalled || isMsgExpired(msg), mentioned: msgMentionedMe(msg), 'selectable': selectMode && isSelectable(msg), 'selected': selectMode && selectedMessageIds.includes(msg.id) }"
                 @click="selectMode && isSelectable(msg) && toggleSelectMessage(msg.id)"
               >
                 <el-checkbox
@@ -147,8 +147,14 @@
                   @click.stop
                   @change="toggleSelectMessage(msg.id)"
                 />
-                <template v-if="msg.msg_type === 'system' || msg.is_recalled">
-                  <div class="im-msg-system">{{ msg.is_recalled ? `${msg.sender_name || '对方'} 撤回了一条消息` : msg.content }}</div>
+                <template v-if="msg.msg_type === 'system'">
+                  <div class="im-msg-system">{{ msg.content }}</div>
+                </template>
+                <template v-else-if="msg.is_recalled">
+                  <div class="im-msg-tag recalled"><i class="fas fa-undo"></i> 该消息已被撤回</div>
+                </template>
+                <template v-else-if="isMsgExpired(msg)">
+                  <div class="im-msg-tag expired"><i class="fas fa-clock"></i> 该消息已过期</div>
                 </template>
                 <template v-else>
                   <div v-if="!msg.is_mine" class="im-msg-avatar">
@@ -229,6 +235,9 @@
                         </div>
                       </template>
                     </div>
+                    <div v-if="msg.burn_seconds && !isMsgExpired(msg)" class="im-msg-burn">
+                      <i class="fas fa-fire"></i> 阅后即焚 · {{ burnRemainingText(msg) }}
+                    </div>
                     <div class="im-msg-time">{{ formatTime(msg.created_at) }}</div>
                   </div>
                   <div v-if="msg.is_mine" class="im-msg-avatar mine">
@@ -236,7 +245,7 @@
                     <i v-else class="fas fa-user"></i>
                   </div>
                   <div class="im-msg-ops">
-                    <el-button text size="small" title="转发" @click.stop="startForward([msg])">
+                    <el-button v-if="!msg.burn_seconds" text size="small" title="转发" @click.stop="startForward([msg])">
                       <i class="fas fa-share"></i>
                     </el-button>
                     <el-button text size="small" title="多选" @click.stop="enterSelectMode([msg])">
@@ -348,6 +357,32 @@
                 >
                   <i class="fas" :class="recording ? 'fa-stop' : 'fa-microphone'"></i>
                 </el-button>
+                <el-popover v-model:visible="burnVisible" placement="top-start" :width="220" trigger="click">
+                  <template #reference>
+                    <el-button
+                      text
+                      size="small"
+                      :class="{ 'im-burn-active': burnSeconds > 0 }"
+                      :title="burnSeconds ? `阅后即焚：${burnLabel(burnSeconds)}` : '阅后即焚'"
+                    >
+                      <i class="fas fa-fire"></i>
+                    </el-button>
+                  </template>
+                  <div class="im-burn-picker">
+                    <div class="im-burn-picker-title">阅后即焚展示时间</div>
+                    <button
+                      v-for="opt in BURN_OPTIONS"
+                      :key="opt.value"
+                      type="button"
+                      class="im-burn-option"
+                      :class="{ active: burnSeconds === opt.value }"
+                      @click="selectBurn(opt.value)"
+                    >
+                      <span>{{ opt.label }}</span>
+                      <i v-if="burnSeconds === opt.value" class="fas fa-check"></i>
+                    </button>
+                  </div>
+                </el-popover>
                 <span v-if="recording" class="im-recording-tip">
                   <span class="rec-dot"></span>
                   录音中 {{ recordSeconds }}"（最长 {{ MAX_RECORD_SECONDS }} 秒）
@@ -355,6 +390,9 @@
                 </span>
                 <span v-else-if="uploadingFile" class="im-composer-tip">文件上传中，请稍候...</span>
                 <span v-else class="im-composer-tip">
+                  <span v-if="burnSeconds > 0" class="im-burn-tip">
+                    <i class="fas fa-fire"></i> 阅后即焚 {{ burnLabel(burnSeconds) }} ·
+                  </span>
                   支持表情、文件、语音{{ store.activeConversation.type === 'group' ? '，@ 群成员可提醒对方' : '' }}
                   <template v-if="store.settings.max_recipients"> · 单次最多转发 {{ store.settings.max_recipients }} 人</template>
                 </span>
@@ -684,6 +722,20 @@ const EMOJI_LIST = [
 ]
 const MAX_FILE_SIZE = 20 * 1024 * 1024
 const MAX_RECORD_SECONDS = 120
+const BURN_OPTIONS = [
+  { value: 0, label: '关闭' },
+  { value: 10, label: '10 秒' },
+  { value: 30, label: '30 秒' },
+  { value: 60, label: '1 分钟' },
+  { value: 300, label: '5 分钟' },
+  { value: 600, label: '10 分钟' },
+  { value: 3600, label: '1 小时' },
+  { value: 86400, label: '1 天' },
+]
+const burnVisible = ref(false)
+const burnSeconds = ref(0)
+const nowTick = ref(Date.now())
+let msgExpireTimer = null
 
 const draft = ref('')
 const searchKeyword = ref('')
@@ -716,6 +768,55 @@ const groupConversations = computed(() =>
   store.conversations.filter(c => c.type === 'group')
 )
 
+function parseMsgTime(value) {
+  if (!value) return NaN
+  return new Date(String(value).replace(' ', 'T')).getTime()
+}
+
+function isMsgExpired(msg) {
+  if (!msg || msg.is_recalled) return false
+  if (msg.is_expired) return true
+  if (!msg.expire_at) return false
+  const t = parseMsgTime(msg.expire_at)
+  return !Number.isNaN(t) && nowTick.value >= t
+}
+
+function burnLabel(seconds) {
+  const hit = BURN_OPTIONS.find(opt => opt.value === Number(seconds))
+  if (hit) return hit.label
+  const n = Number(seconds) || 0
+  if (n >= 86400) return `${Math.round(n / 86400)} 天`
+  if (n >= 3600) return `${Math.round(n / 3600)} 小时`
+  if (n >= 60) return `${Math.round(n / 60)} 分钟`
+  return `${n} 秒`
+}
+
+function burnRemainingText(msg) {
+  const t = parseMsgTime(msg?.expire_at)
+  if (Number.isNaN(t)) return ''
+  let remain = Math.max(0, Math.ceil((t - nowTick.value) / 1000))
+  if (remain >= 3600) {
+    const h = Math.floor(remain / 3600)
+    const m = Math.floor((remain % 3600) / 60)
+    return `${h} 小时 ${m} 分后过期`
+  }
+  if (remain >= 60) {
+    const m = Math.floor(remain / 60)
+    const s = remain % 60
+    return `${m} 分 ${s} 秒后过期`
+  }
+  return `${remain} 秒后过期`
+}
+
+function selectBurn(value) {
+  burnSeconds.value = Number(value) || 0
+  burnVisible.value = false
+}
+
+function burnFields() {
+  return burnSeconds.value > 0 ? { burn_seconds: burnSeconds.value } : {}
+}
+
 function formatTime(value) {
   if (!value) return ''
   const d = new Date(String(value).replace(' ', 'T'))
@@ -744,6 +845,8 @@ function previewText(conv) {
   const lm = conv.last_message
   if (!lm) return conv.type === 'group' ? '群聊已创建' : '开始聊天吧'
   const prefix = lm.sender_name ? `${lm.sender_name}：` : ''
+  if (lm.msg_type === 'recalled' || lm.is_recalled) return `${prefix}该消息已被撤回`
+  if (lm.msg_type === 'expired' || lm.is_expired) return `${prefix}该消息已过期`
   if (lm.msg_type === 'share') return `${prefix}[分享] ${lm.payload?.title || lm.content || ''}`
   if (lm.msg_type === 'forward_bundle') return `${prefix}[合并转发]`
   if (lm.msg_type === 'file') return `${prefix}${lm.content || '[文件]'}`
@@ -828,11 +931,11 @@ function voiceWidth(msg) {
 }
 
 function isSelectable(msg) {
-  return msg && !msg.is_recalled && msg.msg_type !== 'system'
+  return msg && !msg.is_recalled && !msg.burn_seconds && !isMsgExpired(msg) && msg.msg_type !== 'system'
 }
 
 function canRecall(msg) {
-  if (!msg?.is_mine || msg.is_recalled) return false
+  if (!msg?.is_mine || msg.is_recalled || isMsgExpired(msg)) return false
   const t = new Date(String(msg.created_at).replace(' ', 'T')).getTime()
   if (Number.isNaN(t)) return false
   return Date.now() - t <= 2 * 60 * 1000
@@ -840,6 +943,8 @@ function canRecall(msg) {
 
 function bundlePreview(msg, clamp = true) {
   if (!msg) return ''
+  if (msg.is_recalled) return '该消息已被撤回'
+  if (msg.msg_type === 'expired' || msg.is_expired) return '该消息已过期'
   if (msg.msg_type === 'share') return `[分享] ${msg.payload?.title || 'AI 对话分享'}`
   if (msg.msg_type === 'forward_bundle') return `[合并转发] ${msg.payload?.title || ''}`
   if (msg.msg_type === 'file') return `[文件] ${msg.payload?.name || '文件'}`
@@ -957,7 +1062,8 @@ async function sendDraft() {
   draft.value = ''
   try {
     const uuid = (crypto?.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`)
-    await store.sendMessage(convId, { msg_type: 'text', content, client_uuid: uuid })
+    await store.sendMessage(convId, { msg_type: 'text', content, client_uuid: uuid, ...burnFields() })
+    burnSeconds.value = 0
     await scrollToBottom()
   } catch {
     draft.value = content
@@ -1037,7 +1143,9 @@ async function onFilePicked(e) {
         mime: info.mime || file.type || '',
       },
       client_uuid: genClientUuid(),
+      ...burnFields(),
     })
+    burnSeconds.value = 0
     await scrollToBottom()
   } catch {
     ElMessage.error('文件上传失败')
@@ -1201,7 +1309,9 @@ async function finishRecording() {
         name: info.name || fileName,
       },
       client_uuid: genClientUuid(),
+      ...burnFields(),
     })
+    burnSeconds.value = 0
     if (convId === store.activeId) await scrollToBottom()
   } catch {
     ElMessage.error('语音发送失败，请重试')
@@ -1738,6 +1848,9 @@ watch(
 )
 
 onMounted(async () => {
+  msgExpireTimer = setInterval(() => {
+    nowTick.value = Date.now()
+  }, 1000)
   await store.fetchSettings()
   if (!store.settings.can_use_im) return
   if (!store.initialized) {
@@ -1758,6 +1871,10 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  if (msgExpireTimer) {
+    clearInterval(msgExpireTimer)
+    msgExpireTimer = null
+  }
   convMenu.visible = false
   if (recording.value) stopRecording(true)
   stopVoice()
@@ -1961,7 +2078,8 @@ onUnmounted(() => {
   padding: 4px 6px;
   border-radius: 8px;
 }
-.im-msg-row.mine { flex-direction: row-reverse; }
+.im-msg-row.mine { justify-content: flex-end; }
+.im-msg-row.mine .im-msg-ops { order: -1; }
 .im-msg-row.selectable { cursor: pointer; }
 .im-msg-row.selectable:hover { background: rgba(64, 158, 255, 0.05); }
 .im-msg-row.selected { background: rgba(64, 158, 255, 0.12); }
@@ -1973,6 +2091,35 @@ onUnmounted(() => {
   background: #eef1f5;
   padding: 3px 10px;
   border-radius: 10px;
+}
+.im-msg-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  padding: 3px 10px;
+  border-radius: 10px;
+  border: 1px dashed #d3d4d6;
+  color: #909399;
+  background: #f4f4f5;
+}
+.im-msg-tag.recalled {
+  color: #909399;
+  background: #f4f4f5;
+  border-color: #c8c9cc;
+}
+.im-msg-tag.expired {
+  color: #b88230;
+  background: #fdf6ec;
+  border-color: #f3d19e;
+}
+.im-msg-burn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+  font-size: 11px;
+  color: #e6733c;
 }
 .im-msg-avatar {
   width: 34px;
@@ -2176,6 +2323,25 @@ onUnmounted(() => {
 }
 .im-composer-tools { display: flex; align-items: center; justify-content: flex-start; gap: 2px; margin-bottom: 4px; min-height: 28px; }
 .im-composer-tip { font-size: 11px; color: #a8abb2; margin-left: auto; }
+.im-burn-active { color: #e6733c !important; background: rgba(230, 115, 60, 0.1); }
+.im-burn-tip { color: #e6733c; }
+.im-burn-picker { display: flex; flex-direction: column; gap: 2px; }
+.im-burn-picker-title { font-size: 12px; color: #909399; padding: 2px 6px 6px; }
+.im-burn-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border: none;
+  background: transparent;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: #303133;
+  cursor: pointer;
+  text-align: left;
+}
+.im-burn-option:hover { background: #f5f7fa; }
+.im-burn-option.active { color: #e6733c; background: #fff3ec; font-weight: 600; }
 .im-composer-box { display: flex; gap: 8px; align-items: flex-end; }
 .im-composer-box :deep(.el-textarea) { flex: 1; }
 .im-hidden-input { display: none; }

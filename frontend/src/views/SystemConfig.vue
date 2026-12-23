@@ -165,6 +165,10 @@
               <el-input-number v-model="shareForm.im_max_recipients" :min="1" :max="200" />
               <span class="share-config-tip">内部转发单次最多选择的同事/群聊数量</span>
             </el-form-item>
+            <el-form-item label="聊天记录保留天数">
+              <el-input-number v-model="shareForm.im_message_retention_days" :min="0" :max="3650" />
+              <span class="share-config-tip">超过该天数的聊天消息将自动清理，0 表示永久保留</span>
+            </el-form-item>
             <el-form-item>
               <el-button type="primary" :loading="savingShare" @click="handleSaveShareConfig">
                 <i class="fas fa-save"></i> 保存配置
@@ -937,6 +941,7 @@ const shareForm = reactive({
   share_plaza_enabled: true,
   im_ai_bot_enabled: true,
   im_max_recipients: 50,
+  im_message_retention_days: 0,
 })
 const savingShare = ref(false)
 
