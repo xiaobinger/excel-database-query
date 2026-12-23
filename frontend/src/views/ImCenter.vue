@@ -8,7 +8,7 @@
 
     <template v-else>
       <div class="im-shell" :class="{ 'show-chat': mobileChatOpen, 'show-contacts': mobileContactsOpen }">
-        <!-- 左侧：会话列表 -->
+        <!-- 左侧：会话列表 / 企业通讯录 -->
         <aside class="im-sidebar">
           <div class="im-sidebar-head">
             <div class="im-brand">
@@ -21,57 +21,96 @@
             </el-button>
           </div>
 
-          <div class="im-search-row">
-            <el-input v-model="searchKeyword" size="small" clearable placeholder="搜索会话或消息" @keyup.enter="doSearch">
-              <template #prefix><i class="fas fa-search"></i></template>
-            </el-input>
+          <div class="im-side-tabs">
+            <button type="button" :class="{ active: sidebarTab === 'messages' }" @click="sidebarTab = 'messages'">
+              <i class="fas fa-comment-dots"></i> 消息
+            </button>
+            <button type="button" :class="{ active: sidebarTab === 'contacts' }" @click="switchToContacts">
+              <i class="fas fa-address-book"></i> 企业通讯录
+            </button>
           </div>
 
-          <div v-if="searchMode" class="im-search-results">
-            <div class="im-search-head">
-              <span>消息搜索：{{ searchKeyword }}</span>
-              <el-button text size="small" @click="exitSearch">返回</el-button>
+          <template v-if="sidebarTab === 'messages'">
+            <div class="im-search-row">
+              <el-input v-model="searchKeyword" size="small" clearable placeholder="搜索会话或消息" @keyup.enter="doSearch">
+                <template #prefix><i class="fas fa-search"></i></template>
+              </el-input>
             </div>
-            <div v-if="!searchResults.length" class="im-empty-small">未找到相关消息</div>
-            <div v-for="item in searchResults" :key="item.id" class="im-search-item" @click="jumpToSearch(item)">
-              <div class="im-search-title">{{ item.conversation_title }} · {{ item.sender_name }}</div>
-              <div class="im-search-content">{{ item.content }}</div>
-              <div class="im-search-time">{{ formatTime(item.created_at) }}</div>
-            </div>
-          </div>
 
-          <div v-else class="im-conv-list">
-            <div v-if="store.loadingMessages && !store.conversations.length" class="im-empty-small">加载中...</div>
-            <div v-else-if="!store.conversations.length" class="im-empty-small">
-              暂无会话，从右侧通讯录选择同事或点击「建群」开始交流
+            <div v-if="searchMode" class="im-search-results">
+              <div class="im-search-head">
+                <span>消息搜索：{{ searchKeyword }}</span>
+                <el-button text size="small" @click="exitSearch">返回</el-button>
+              </div>
+              <div v-if="!searchResults.length" class="im-empty-small">未找到相关消息</div>
+              <div v-for="item in searchResults" :key="item.id" class="im-search-item" @click="jumpToSearch(item)">
+                <div class="im-search-title">{{ item.conversation_title }} · {{ item.sender_name }}</div>
+                <div class="im-search-content">{{ item.content }}</div>
+                <div class="im-search-time">{{ formatTime(item.created_at) }}</div>
+              </div>
             </div>
-            <div
-              v-for="conv in store.conversations"
-              :key="conv.id"
-              class="im-conv-item"
-              :class="{ active: conv.id === store.activeId, pinned: conv.is_pinned }"
-              @click="selectConversation(conv)"
-              @contextmenu.prevent="openConvMenu($event, conv)"
-            >
-              <div class="im-avatar" :class="conv.type">
-                <img v-if="conv.type === 'private' && conv.peer?.avatar" :src="`/api/auth/avatar/${conv.peer.avatar}`" alt="" />
-                <i v-else :class="conv.type === 'group' ? 'fas fa-users' : 'fas fa-user'"></i>
-                <span v-if="conv.type === 'private' && conv.peer?.online" class="online-dot"></span>
+
+            <div v-else class="im-conv-list">
+              <div v-if="store.loadingMessages && !store.conversations.length" class="im-empty-small">加载中...</div>
+              <div v-else-if="!store.conversations.length" class="im-empty-small">
+                暂无会话，切换到「企业通讯录」选择同事或点击「建群」开始交流
               </div>
-              <div class="im-conv-main">
-                <div class="im-conv-top">
-                  <span class="im-conv-name">
-                    <i v-if="conv.is_muted" class="fas fa-bell-slash muted-icon" title="免打扰"></i>
-                    <i v-if="conv.is_pinned" class="fas fa-thumbtack pin-icon" title="已置顶"></i>
-                    {{ conv.title }}
-                  </span>
-                  <span class="im-conv-time">{{ shortTime(conv.last_message?.created_at || conv.last_message_at) }}</span>
+              <div
+                v-for="conv in store.conversations"
+                :key="conv.id"
+                class="im-conv-item"
+                :class="{ active: conv.id === store.activeId, pinned: conv.is_pinned }"
+                @click="selectConversation(conv)"
+                @contextmenu.prevent="openConvMenu($event, conv)"
+              >
+                <div
+                  class="im-avatar"
+                  :class="conv.type"
+                  @contextmenu.prevent.stop="conv.type === 'private' && conv.peer && openUserCard(conv.peer, $event)"
+                >
+                  <img v-if="conv.type === 'private' && conv.peer?.avatar" :src="`/api/auth/avatar/${conv.peer.avatar}`" alt="" />
+                  <i v-else :class="conv.type === 'group' ? 'fas fa-users' : 'fas fa-user'"></i>
+                  <span v-if="conv.type === 'private' && conv.peer?.online" class="online-dot"></span>
                 </div>
-                <div class="im-conv-bottom">
-                  <span class="im-conv-preview">{{ previewText(conv) }}</span>
-                  <span v-if="conv.unread_count" class="im-unread">{{ conv.unread_count > 99 ? '99+' : conv.unread_count }}</span>
+                <div class="im-conv-main">
+                  <div class="im-conv-top">
+                    <span class="im-conv-name">
+                      <i v-if="conv.is_muted" class="fas fa-bell-slash muted-icon" title="免打扰"></i>
+                      <i v-if="conv.is_pinned" class="fas fa-thumbtack pin-icon" title="已置顶"></i>
+                      {{ conv.title }}
+                    </span>
+                    <span class="im-conv-time">{{ shortTime(conv.last_message?.created_at || conv.last_message_at) }}</span>
+                  </div>
+                  <div class="im-conv-bottom">
+                    <span class="im-conv-preview">{{ previewText(conv) }}</span>
+                    <span v-if="conv.unread_count" class="im-unread">{{ conv.unread_count > 99 ? '99+' : conv.unread_count }}</span>
+                  </div>
                 </div>
               </div>
+            </div>
+          </template>
+
+          <!-- 企业通讯录（左侧固定标签打开后展示） -->
+          <div v-else class="im-contacts-panel">
+            <div class="im-contacts-search">
+              <el-input v-model="contactKeyword" size="small" clearable placeholder="搜索同事姓名/账号">
+                <template #prefix><i class="fas fa-search"></i></template>
+              </el-input>
+            </div>
+            <div class="im-contact-tabs">
+              <button type="button" :class="{ active: contactFilter === 'all' }" @click="contactFilter = 'all'">全部</button>
+              <button type="button" :class="{ active: contactFilter === 'star' }" @click="contactFilter = 'star'">星标 ★</button>
+            </div>
+            <div class="im-contact-list">
+              <div v-if="!store.contactsLoaded" class="im-empty-small">加载通讯录...</div>
+              <div v-else-if="!filteredContacts.length" class="im-empty-small">暂无符合条件的同事</div>
+              <ContactTree
+                v-else
+                :contacts="filteredContacts"
+                @pick="startPrivateChat"
+                @star="starContact"
+                @card="openUserCard"
+              />
             </div>
           </div>
         </aside>
@@ -110,7 +149,7 @@
                 <el-button v-if="store.activeConversation.type === 'group'" text size="small" @click="openMemberDialog">
                   <i class="fas fa-user-friends"></i> 成员
                 </el-button>
-                <button class="im-mobile-btn" @click="mobileContactsOpen = true"><i class="fas fa-address-book"></i></button>
+                <button class="im-mobile-btn" @click="openContactsTab"><i class="fas fa-address-book"></i></button>
               </div>
             </header>
 
@@ -160,7 +199,7 @@
                   <div class="im-msg-tag expired"><i class="fas fa-clock"></i> 该消息已过期</div>
                 </template>
                 <template v-else>
-                  <div v-if="!msg.is_mine" class="im-msg-avatar">
+                  <div v-if="!msg.is_mine" class="im-msg-avatar" @contextmenu.prevent.stop="openUserCardFromMessage(msg, $event)">
                     <img v-if="msg.sender_avatar" :src="avatarSrc(msg.sender_avatar)" alt="" />
                     <i v-else class="fas" :class="msg.msg_type === 'ai' ? 'fa-robot' : 'fa-user'"></i>
                   </div>
@@ -243,7 +282,7 @@
                     </div>
                     <div class="im-msg-time">{{ formatTime(msg.created_at) }}</div>
                   </div>
-                  <div v-if="msg.is_mine" class="im-msg-avatar mine">
+                  <div v-if="msg.is_mine" class="im-msg-avatar mine" @contextmenu.prevent.stop="openUserCardFromMessage(msg, $event)">
                     <img v-if="myAvatar" :src="avatarSrc(myAvatar)" alt="" />
                     <i v-else class="fas fa-user"></i>
                   </div>
@@ -422,38 +461,106 @@
           <div v-else class="im-empty-main">
             <i class="fas fa-comments"></i>
             <div>选择一个会话开始聊天</div>
-            <div class="im-empty-hint">也可以在右侧通讯录点击同事发起私聊</div>
-            <el-button class="im-empty-contacts-btn" size="small" @click="mobileContactsOpen = true">打开通讯录</el-button>
+            <div class="im-empty-hint">也可以打开左侧「企业通讯录」选择同事发起私聊</div>
+            <el-button class="im-empty-contacts-btn" size="small" @click="openContactsTab">打开企业通讯录</el-button>
           </div>
         </main>
 
-        <!-- 右侧：通讯录 -->
-        <aside class="im-contacts">
-          <div class="im-contacts-head">
-            <span><i class="fas fa-address-book"></i> 企业通讯录</span>
-            <button class="im-mobile-close" @click="mobileContactsOpen = false"><i class="fas fa-times"></i></button>
+        <!-- 右侧：群聊成员列表 -->
+        <aside v-if="store.activeConversation && store.activeConversation.type === 'group'" class="im-group-panel">
+          <div class="im-group-panel-head">
+            <span><i class="fas fa-users"></i> 群成员</span>
+            <span class="im-group-panel-count">{{ groupMembers.length }}</span>
           </div>
-          <div class="im-contacts-search">
-            <el-input v-model="contactKeyword" size="small" clearable placeholder="搜索同事姓名/账号">
-              <template #prefix><i class="fas fa-search"></i></template>
-            </el-input>
-          </div>
-          <div class="im-contact-tabs">
-            <button type="button" :class="{ active: contactFilter === 'all' }" @click="contactFilter = 'all'">全部</button>
-            <button type="button" :class="{ active: contactFilter === 'star' }" @click="contactFilter = 'star'">星标 ★</button>
-          </div>
-          <div class="im-contact-list">
-            <div v-if="!store.contactsLoaded" class="im-empty-small">加载通讯录...</div>
-            <div v-else-if="!filteredContacts.length" class="im-empty-small">暂无符合条件的同事</div>
-            <ContactTree
-              v-else
-              :contacts="filteredContacts"
-              @pick="startPrivateChat"
-              @star="starContact"
-            />
+          <div class="im-group-member-list">
+            <div
+              v-for="m in groupMembers"
+              :key="m.id"
+              class="im-group-member"
+              :class="{ owner: m.role === 'owner', admin: m.role === 'admin' }"
+            >
+              <div class="im-gm-avatar" @contextmenu.prevent.stop="openUserCard(m, $event)">
+                <img v-if="m.avatar" :src="avatarSrc(m.avatar)" alt="" />
+                <i v-else class="fas fa-user"></i>
+                <span v-if="m.role === 'owner'" class="im-gm-role-badge owner" title="群主"><i class="fas fa-crown"></i></span>
+                <span v-else-if="m.role === 'admin'" class="im-gm-role-badge admin" title="群管理员"><i class="fas fa-user-shield"></i></span>
+                <span v-if="m.online" class="im-gm-online"></span>
+              </div>
+              <div class="im-gm-main">
+                <div class="im-gm-top">
+                  <span class="im-gm-name" :title="m.display_name">{{ m.display_name }}</span>
+                  <span class="im-gm-gender" :class="genderClass(m.gender)" :title="genderLabel(m.gender)">
+                    <i class="fas" :class="genderIcon(m.gender)"></i>{{ genderLabel(m.gender) }}
+                  </span>
+                  <span v-if="m.role === 'owner'" class="im-gm-role-text owner">群主</span>
+                  <span v-else-if="m.role === 'admin'" class="im-gm-role-text admin">管理员</span>
+                </div>
+                <div class="im-gm-sub" :title="memberOrgLine(m)">{{ memberOrgLine(m) }}</div>
+              </div>
+            </div>
           </div>
         </aside>
       </div>
+
+      <!-- 用户名片 -->
+      <Teleport to="body">
+        <div v-if="profileCard.visible" class="im-card-mask" @click="profileCard.visible = false" @contextmenu.prevent="profileCard.visible = false">
+          <div class="im-card" @click.stop>
+            <div class="im-card-cover">
+              <span v-if="profileCard.user?.online" class="im-card-status online"><i></i> 在线</span>
+              <span v-else class="im-card-status"><i></i> 离线</span>
+            </div>
+            <div class="im-card-body">
+              <div class="im-card-avatar-wrap">
+                <div class="im-card-avatar">
+                  <img v-if="profileCard.user?.avatar" :src="avatarSrc(profileCard.user.avatar)" alt="" />
+                  <i v-else class="fas fa-user"></i>
+                </div>
+              </div>
+              <div class="im-card-name-row">
+                <span class="im-card-name">{{ profileCard.user?.display_name || profileCard.user?.nickname || '未知用户' }}</span>
+                <span class="im-gm-gender" :class="genderClass(profileCard.user?.gender)">
+                  <i class="fas" :class="genderIcon(profileCard.user?.gender)"></i>{{ genderLabel(profileCard.user?.gender) }}
+                </span>
+                <span v-if="profileCard.user?.role === 'owner'" class="im-gm-role-text owner">群主</span>
+                <span v-else-if="profileCard.user?.role === 'admin'" class="im-gm-role-text admin">管理员</span>
+              </div>
+              <div v-if="profileCardUser.nickname && profileCardUser.nickname !== profileCardUser.display_name" class="im-card-nick">
+                群昵称：{{ profileCardUser.nickname }}
+              </div>
+              <div class="im-card-role-line">
+                <i class="fas fa-briefcase"></i>
+                <span :title="profileCardUser.orgLine">{{ profileCardUser.orgLine }}</span>
+              </div>
+              <div class="im-card-tags">
+                <span v-if="profileCardUser.starred" class="im-card-tag star"><i class="fas fa-star"></i> 星标同事</span>
+                <span class="im-card-tag"><i class="fas fa-building"></i> {{ profileCardUser.companyName }}</span>
+                <span class="im-card-tag"><i class="fas fa-sitemap"></i> {{ profileCardUser.departmentName }}</span>
+                <span class="im-card-tag"><i class="fas fa-user-tag"></i> {{ profileCardUser.bizRoleName }}</span>
+              </div>
+              <div class="im-card-grid">
+                <div class="im-card-field">
+                  <span class="im-card-label">账号</span>
+                  <span class="im-card-value" :title="profileCardUser.username">{{ profileCardUser.username || '—' }}</span>
+                </div>
+                <div class="im-card-field">
+                  <span class="im-card-label">手机号</span>
+                  <span class="im-card-value" :title="profileCardUser.phone">{{ profileCardUser.phone || '未填写' }}</span>
+                </div>
+                <div class="im-card-field">
+                  <span class="im-card-label">在线状态</span>
+                  <span class="im-card-value" :class="{ 'im-card-online': profileCardUser.online }">{{ profileCardUser.online ? '在线' : '离线' }}</span>
+                </div>
+                <div class="im-card-field">
+                  <span class="im-card-label">群内身份</span>
+                  <span class="im-card-value">{{ profileCardUser.role ? roleLabel(profileCardUser.role) : '—' }}</span>
+                </div>
+              </div>
+              <div class="im-card-foot">右键查看名片 · 点击空白处关闭</div>
+            </div>
+          </div>
+        </div>
+      </Teleport>
 
       <!-- 会话右键菜单 -->
       <Teleport to="body">
@@ -511,6 +618,10 @@
         </div>
         <div v-if="groupMembers.length" class="im-member-list">
           <div v-for="m in groupMembers" :key="m.id" class="im-member-item">
+            <div class="im-member-avatar" @contextmenu.prevent.stop="openUserCard(m, $event)">
+              <img v-if="m.avatar" :src="avatarSrc(m.avatar)" alt="" />
+              <i v-else class="fas fa-user"></i>
+            </div>
             <div class="im-contact-main">
               <div class="im-contact-name">
                 {{ m.display_name }}
@@ -520,6 +631,7 @@
                 {{ m.original_name || m.role_name || '员工' }}<span v-if="m.id === currentUserId">（我）</span>
                 <span v-if="m.is_muted_by_admin" class="im-member-muted">已禁言{{ muteText(m) }}</span>
               </div>
+              <div class="im-member-org" :title="memberOrgLine(m)">{{ memberOrgLine(m) }}</div>
             </div>
             <el-tag size="small" :type="m.role === 'owner' ? 'danger' : (m.role === 'admin' ? 'warning' : 'info')">
               {{ roleLabel(m.role) }}
@@ -776,11 +888,105 @@ const searchMode = ref(false)
 const searchResults = ref([])
 const contactKeyword = ref('')
 const contactFilter = ref('all')
+const sidebarTab = ref('messages')
 const mobileChatOpen = ref(false)
 const mobileContactsOpen = ref(false)
 const messageScrollRef = ref(null)
 
 const convMenu = reactive({ visible: false, x: 0, y: 0, conv: null })
+const profileCard = reactive({ visible: false, user: null })
+
+function openContactsTab() {
+  sidebarTab.value = 'contacts'
+  mobileChatOpen.value = false
+  mobileContactsOpen.value = true
+}
+
+function switchToContacts() {
+  sidebarTab.value = sidebarTab.value === 'contacts' ? 'messages' : 'contacts'
+  if (sidebarTab.value === 'contacts') mobileChatOpen.value = false
+}
+
+function genderLabel(gender) {
+  if (gender === 'male') return '男'
+  if (gender === 'female') return '女'
+  return '未知'
+}
+function genderIcon(gender) {
+  if (gender === 'male') return 'fa-mars'
+  if (gender === 'female') return 'fa-venus'
+  return 'fa-genderless'
+}
+function genderClass(gender) {
+  if (gender === 'male') return 'male'
+  if (gender === 'female') return 'female'
+  return 'unknown'
+}
+
+function findContactById(id) {
+  if (id == null) return null
+  const contact = store.contacts.find(c => Number(c.id) === Number(id))
+  if (contact) return contact
+  const members = store.activeConversation?.members || []
+  return members.find(m => Number(m.id) === Number(id)) || null
+}
+
+function openUserCard(user, event) {
+  if (!user) return
+  const fallback = user.id != null ? findContactById(user.id) : null
+  const merged = { ...(fallback || {}), ...user }
+  if (!merged.avatar && fallback?.avatar) merged.avatar = fallback.avatar
+  if (merged.original_name) merged.display_name = merged.original_name
+  profileCard.user = merged
+  profileCard.visible = true
+}
+
+function openUserCardFromMessage(msg, event) {
+  if (!msg) return
+  if (msg.msg_type === 'ai' && !msg.sender_id && !msg.is_mine) return
+  if (msg.is_mine) {
+    const self = findContactById(currentUserId.value) || {}
+    openUserCard({
+      ...self,
+      ...currentUser.value,
+      id: currentUserId.value,
+      display_name: currentUser.value.display_name || currentUser.value.username || self.display_name || '我',
+      avatar: myAvatar.value,
+      online: true,
+    }, event)
+    return
+  }
+  const info = findContactById(msg.sender_id) || {}
+  openUserCard({
+    ...info,
+    id: msg.sender_id,
+    display_name: msg.sender_name || info.display_name || '',
+    avatar: msg.sender_avatar || info.avatar || '',
+  }, event)
+}
+
+function memberOrgLine(member) {
+  if (!member) return ''
+  const company = member.company_name || '未分配公司'
+  const dept = member.department_name || '未分配部门'
+  const role = member.role_name || '员工'
+  return `${company} - ${dept} - ${role}`
+}
+
+const profileCardUser = computed(() => {
+  const u = profileCard.user || {}
+  const companyName = u.company_name || '未分配公司'
+  const departmentName = u.department_name || '未分配部门'
+  const bizRoleName = u.role_name || '员工'
+  return {
+    ...u,
+    displayName: u.display_name || u.original_name || u.sender_name || u.username || '未知用户',
+    companyName,
+    departmentName,
+    bizRoleName,
+    orgLine: `${companyName} - ${departmentName} - ${bizRoleName}`,
+  }
+})
 
 const modeTitle = computed(() => {
   if (store.connectedMode === 'sse') return '实时连接中（SSE）'
@@ -1608,13 +1814,23 @@ const groupMembers = computed(() => {
   return (conv.members || []).map(m => {
     const info = map.get(m.id)
     const self = Number(m.id) === Number(currentUserId.value)
-    const originalName = info?.display_name || (self ? (currentUser.value.display_name || currentUser.value.username) : m.display_name) || `用户 #${m.id}`
+    const originalName = info?.display_name || (self ? (currentUser.value.display_name || currentUser.value.username) : (m.display_name || m.username)) || info?.username || m.username || `用户 #${m.id}`
     return {
       ...info,
       ...m,
       display_name: m.nickname || originalName,
       original_name: originalName,
-      role_name: info?.role_name || (self ? '当前用户' : ''),
+      username: m.username || info?.username || '',
+      avatar: m.avatar || info?.avatar || '',
+      gender: m.gender || info?.gender || '',
+      phone: m.phone || info?.phone || '',
+      role_name: m.role_name || info?.role_name || (self ? '当前用户' : ''),
+      company_id: m.company_id || info?.company_id || null,
+      company_name: m.company_name || info?.company_name || '',
+      department_id: m.department_id || info?.department_id || null,
+      department_name: m.department_name || info?.department_name || '',
+      online: !!m.online || !!info?.online,
+      starred: !!info?.starred,
     }
   })
 })
@@ -1957,7 +2173,12 @@ watch(
   }
 )
 
+function onGlobalKeydown(e) {
+  if (e.key === 'Escape' && profileCard.visible) profileCard.visible = false
+}
+
 onMounted(async () => {
+  window.addEventListener('keydown', onGlobalKeydown)
   msgExpireTimer = setInterval(() => {
     nowTick.value = Date.now()
   }, 1000)
@@ -1981,6 +2202,8 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', onGlobalKeydown)
+  profileCard.visible = false
   if (msgExpireTimer) {
     clearInterval(msgExpireTimer)
     msgExpireTimer = null
@@ -2058,6 +2281,41 @@ onUnmounted(() => {
 }
 .im-mode-dot.sse { background: #67c23a; }
 .im-mode-dot.poll { background: #e6a23c; }
+.im-side-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid #ebeef5;
+  background: #fff;
+}
+.im-side-tabs button {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border: 1px solid transparent;
+  background: #f4f6f9;
+  border-radius: 7px;
+  padding: 6px 4px;
+  font-size: 12px;
+  color: #606266;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.im-side-tabs button:hover { color: var(--el-color-primary); }
+.im-side-tabs button.active {
+  background: #ecf5ff;
+  border-color: #b3d8ff;
+  color: var(--el-color-primary);
+  font-weight: 600;
+}
+.im-contacts-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
 .im-search-row { padding: 10px 12px 6px; }
 .im-conv-list { flex: 1; overflow-y: auto; padding: 4px 6px 10px; }
 .im-conv-item {
@@ -2516,26 +2774,145 @@ onUnmounted(() => {
 .im-empty-hint { font-size: 12px; color: #b0b3b8; }
 .im-empty-contacts-btn { display: none; }
 
-/* 右侧通讯录 */
-.im-contacts {
-  width: 250px;
+/* 右侧群成员列表 */
+.im-group-panel {
+  width: 240px;
   flex-shrink: 0;
   border-left: 1px solid #ebeef5;
   display: flex;
   flex-direction: column;
   background: #fafbfc;
 }
-.im-contacts-head {
+.im-group-panel-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 12px;
+  padding: 12px 14px;
   font-size: 14px;
   font-weight: 600;
   color: #303133;
   border-bottom: 1px solid #ebeef5;
 }
-.im-contacts-head i { color: var(--el-color-primary); margin-right: 5px; }
+.im-group-panel-head i { color: var(--el-color-primary); margin-right: 6px; }
+.im-group-panel-count {
+  font-size: 12px;
+  font-weight: 500;
+  color: #909399;
+  background: #fff;
+  border: 1px solid #e4e7ed;
+  border-radius: 10px;
+  padding: 1px 8px;
+}
+.im-group-member-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.im-group-member {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 8px;
+  border-radius: 9px;
+  transition: background 0.15s;
+}
+.im-group-member:hover { background: #eef2f7; }
+.im-group-member.owner { background: linear-gradient(90deg, #fff5f5 0%, rgba(255, 245, 245, 0) 100%); }
+.im-gm-avatar {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: #e6f0ff;
+  color: #409eff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 14px;
+  cursor: context-menu;
+}
+.im-gm-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+}
+.im-gm-role-badge {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 8px;
+  color: #fff;
+  border: 1.5px solid #fff;
+  box-sizing: border-box;
+}
+.im-gm-role-badge.owner { background: #f56c6c; }
+.im-gm-role-badge.admin { background: #e6a23c; }
+.im-gm-online {
+  position: absolute;
+  left: -1px;
+  top: -1px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #22c55e;
+  border: 1.5px solid #fff;
+  box-sizing: border-box;
+}
+.im-gm-main { flex: 1; min-width: 0; }
+.im-gm-top { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.im-gm-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: #303133;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.im-gm-gender {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 8px;
+  font-size: 10px;
+  line-height: 16px;
+}
+.im-gm-gender.male { color: #3b82f6; background: #eff6ff; }
+.im-gm-gender.female { color: #ec4899; background: #fdf2f8; }
+.im-gm-gender.unknown { color: #94a3b8; background: #f1f5f9; }
+.im-gm-role-text {
+  flex-shrink: 0;
+  font-size: 10px;
+  line-height: 16px;
+  padding: 0 5px;
+  border-radius: 8px;
+}
+.im-gm-role-text.owner { background: #fef0f0; color: #f56c6c; }
+.im-gm-role-text.admin { background: #fdf6ec; color: #e6a23c; }
+.im-gm-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: #909399;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .im-contacts-search { padding: 10px 12px 4px; }
 .im-contact-tabs { display: flex; gap: 6px; padding: 4px 12px 8px; }
 .im-contact-tabs button {
@@ -2565,6 +2942,167 @@ onUnmounted(() => {
 .im-contact-sub { font-size: 11px; color: #909399; display: flex; gap: 6px; }
 .online-text { color: #67c23a; }
 .starred-icon { color: #e6a23c; }
+
+/* 用户名片 */
+.im-card-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 4100;
+  background: rgba(15, 23, 42, 0.32);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  animation: imCardFade 0.15s ease-out;
+}
+.im-card {
+  width: 360px;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 40px);
+  overflow-y: auto;
+  background: #fff;
+  border-radius: 16px;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.28);
+  animation: imCardPop 0.18s ease-out;
+}
+.im-card-cover {
+  position: relative;
+  height: 86px;
+  background: linear-gradient(135deg, #2563eb 0%, #4f46e5 52%, #7c3aed 100%);
+  overflow: hidden;
+}
+.im-card-cover::after {
+  content: '';
+  position: absolute;
+  right: -30px;
+  top: -40px;
+  width: 120px;
+  height: 120px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.12);
+}
+.im-card-cover::before {
+  content: '';
+  position: absolute;
+  left: -20px;
+  bottom: -50px;
+  width: 100px;
+  height: 100px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.08);
+}
+.im-card-status {
+  position: absolute;
+  right: 12px;
+  top: 12px;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+  font-size: 11px;
+}
+.im-card-status i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #cbd5e1;
+  display: inline-block;
+}
+.im-card-status.online i { background: #4ade80; box-shadow: 0 0 6px #4ade80; }
+.im-card-body {
+  position: relative;
+  padding: 0 20px 16px;
+}
+.im-card-avatar-wrap { margin-top: -34px; }
+.im-card-avatar {
+  width: 72px;
+  height: 72px;
+  border-radius: 50%;
+  border: 4px solid #fff;
+  background: #e6f0ff;
+  color: #409eff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 28px;
+  overflow: hidden;
+  box-sizing: border-box;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.16);
+}
+.im-card-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.im-card-name-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.im-card-name { font-size: 19px; font-weight: 700; color: #0f172a; }
+.im-card-nick { margin-top: 4px; font-size: 12px; color: #64748b; }
+.im-card-role-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  font-size: 13px;
+  color: #475569;
+}
+.im-card-role-line i { color: #6366f1; flex-shrink: 0; }
+.im-card-role-line span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.im-card-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.im-card-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: #f1f5f9;
+  color: #475569;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.im-card-tag i { color: #64748b; flex-shrink: 0; }
+.im-card-tag.star { background: #fef3c7; color: #b45309; }
+.im-card-tag.star i { color: #f59e0b; }
+.im-card-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 14px;
+}
+.im-card-field {
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: #f8fafc;
+  border: 1px solid #eef2f7;
+}
+.im-card-label { display: block; margin-bottom: 3px; font-size: 11px; color: #94a3b8; }
+.im-card-value {
+  display: block;
+  font-size: 13px;
+  color: #334155;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.im-card-online { color: #16a34a; font-weight: 600; }
+.im-card-foot { margin-top: 14px; text-align: center; font-size: 11px; color: #cbd5e1; }
+@keyframes imCardFade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes imCardPop {
+  from { opacity: 0; transform: translateY(8px) scale(0.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
 
 /* 右键菜单 */
 .im-ctx-mask { position: fixed; inset: 0; z-index: 3998; }
@@ -2603,6 +3141,29 @@ onUnmounted(() => {
 }
 .im-member-list { max-height: 300px; overflow-y: auto; }
 .im-member-item { display: flex; align-items: center; gap: 10px; padding: 8px 4px; border-bottom: 1px solid #f0f2f5; }
+.im-member-avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: #e6f0ff;
+  color: #409eff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 12px;
+  cursor: context-menu;
+}
+.im-member-avatar img { width: 100%; height: 100%; object-fit: cover; border-radius: 50%; }
+.im-member-org {
+  margin-top: 2px;
+  font-size: 11px;
+  color: #a8abb2;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
 .im-member-add { display: flex; gap: 8px; margin-top: 12px; }
 
 .im-announcement-banner {
@@ -2654,15 +3215,7 @@ onUnmounted(() => {
   }
   .im-shell.show-chat .im-main { display: flex; }
   .im-shell.show-chat .im-sidebar { display: none; }
-  .im-contacts {
-    display: none;
-    position: absolute;
-    inset: 0;
-    z-index: 3;
-    width: 100%;
-    border-left: none;
-  }
-  .im-shell.show-contacts .im-contacts { display: flex; }
+  .im-group-panel { display: none; }
   .im-mobile-btn, .im-mobile-close { display: inline-flex; align-items: center; }
   .im-empty-contacts-btn { display: inline-flex; }
   .im-msg-body { max-width: 78%; }

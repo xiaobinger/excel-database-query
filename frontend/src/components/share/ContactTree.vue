@@ -38,14 +38,14 @@
                     @click.stop
                     @change="toggleSelect(u.id)"
                   />
-                  <span class="ct-avatar">
+                  <span class="ct-avatar" @contextmenu.prevent.stop="emit('card', u)">
                     <img v-if="u.avatar" :src="`/api/auth/avatar/${u.avatar}`" alt="" />
                     <i v-else class="fas fa-user"></i>
                     <span v-if="u.online" class="ct-online-dot"></span>
                   </span>
                   <span class="ct-user-main">
-                    <span class="ct-user-name">{{ u.display_name }}</span>
-                    <span class="ct-user-sub">
+                    <span class="ct-user-name" :title="u.display_name">{{ u.display_name }}</span>
+                    <span class="ct-user-sub" :title="`${u.company_name || '未分配公司'}-${u.department_name || '未分配部门'}-${u.role_name || '员工'}`">
                       {{ u.role_name || '员工' }}
                       <span v-if="u.online" class="ct-online-text"> · 在线</span>
                     </span>
@@ -79,7 +79,7 @@ const props = defineProps({
   modelValue: { type: Array, default: () => [] },
   showStar: { type: Boolean, default: true },
 })
-const emit = defineEmits(['update:modelValue', 'pick', 'star'])
+const emit = defineEmits(['update:modelValue', 'pick', 'star', 'card'])
 
 const collapsed = reactive({})
 const isCollapsed = (key) => !!collapsed[key]
@@ -305,6 +305,9 @@ const tree = computed(() => {
 .ct-user-sub {
   font-size: 11px;
   color: #94a3b8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ct-online-text {
