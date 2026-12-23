@@ -561,28 +561,76 @@ def im_stream():
         cursor = after_id
         first = True
         started = time.time()
-        last_ping = started
+        last_push = started
+        last_conv_refresh = 0.0
+        last_conv_sig = None
         try:
             while time.time() - started < 55:
-                result = ImService.poll(user_id, cursor, active_conv, init=first)
+                now = time.time()
+                need_conv = first or (now - last_conv_refresh >= 3)
+                result = ImService.poll(
+                    user_id, cursor, active_conv, init=first,
+                    include_conversations=need_conv,
+                )
                 first = False
                 cursor = result.get('cursor', cursor)
-                if result.get('messages'):
+                messages = result.get('messages') or []
+                conversations = result.get('conversations') or []
+                unread_total = result.get('unread_total', 0)
+                if need_conv:
+                    last_conv_refresh = time.time()
+                elif messages:
+                    # 轻量轮询发现新消息时补拉会话列表，前端需要更新会话预览/未读
+                    conversations = ImService.list_conversations(user_id)
+                    unread_total = sum(c.get('unread_count') or 0 for c in conversations)
+                    last_conv_refresh = time.time()
+                conv_sig = None
+                if conversations or need_conv:
+                    conv_sig = json.dumps(conversations, sort_keys=True, ensure_ascii=False, default=str)
+                conv_changed = conv_sig is not None and conv_sig != last_conv_sig
+                # 每轮及时释放数据库会话/连接，避免长连接占用连接和旧事务快照看不到新消息
+                try:
+                    db.session.remove()
+                except Exception:  # noqa: BLE001
+                    pass
+                if messages:
                     payload = {
                         'type': 'messages',
-                        'messages': result['messages'],
+                        'messages': messages,
                         'cursor': cursor,
                         'has_more': result.get('has_more', False),
-                        'conversations': result['conversations'],
-                        'unread_total': result['unread_total'],
+                        'conversations': conversations,
+                        'unread_total': unread_total,
                     }
                     yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-                    last_ping = time.time()
+                    if conv_sig is not None:
+                        last_conv_sig = conv_sig
+                    last_push = time.time()
                     continue
-                if time.time() - last_ping > 12:
-                    yield f": ping {int(time.time())}\n\n"
-                    last_ping = time.time()
-                time.sleep(1.5)
+                if conv_changed:
+                    payload = {
+                        'type': 'update',
+                        'messages': [],
+                        'cursor': cursor,
+                        'conversations': conversations,
+                        'unread_total': unread_total,
+                    }
+                    yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                    last_conv_sig = conv_sig
+                    last_push = time.time()
+                    continue
+                now = time.time()
+                if now - last_push >= 3:
+                    # 使用 JSON 心跳而非注释行：浏览器 EventSource 才能感知连接存活，
+                    # 若被中间代理缓冲，前端可据此触发轮询兜底。
+                    payload = {
+                        'type': 'ping',
+                        'cursor': cursor,
+                        'unread_total': unread_total,
+                    }
+                    yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                    last_push = now
+                time.sleep(1.0)
             yield "event: reconnect\ndata: {}\n\n"
         except GeneratorExit:
             pass
@@ -600,7 +648,7 @@ def im_stream():
 
     headers = {
         'Content-Type': 'text/event-stream; charset=utf-8',
-        'Cache-Control': 'no-cache, no-transform',
+        'Cache-Control': 'no-cache, no-store, no-transform',
         'X-Accel-Buffering': 'no',
         'Connection': 'keep-alive',
     }

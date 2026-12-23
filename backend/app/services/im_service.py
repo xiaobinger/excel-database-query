@@ -603,7 +603,8 @@ class ImService:
         db.session.commit()
 
     @staticmethod
-    def poll(user_id, after_message_id=0, active_conversation_id=None, init=False):
+    def poll(user_id, after_message_id=0, active_conversation_id=None, init=False,
+             include_conversations=True):
         ImService.update_presence(user_id, active_conversation_id)
         member_rows = ImConversationMember.query.filter_by(user_id=user_id).all()
         conv_ids = [m.conversation_id for m in member_rows]
@@ -621,6 +622,7 @@ class ImService:
 
         messages = []
         has_more = False
+        last_returned_id = 0
         if conv_ids and not init:
             query = ImService._visible_messages_query(user_id).filter(
                 ImMessage.conversation_id.in_(conv_ids),
@@ -631,7 +633,7 @@ class ImService:
             rows = rows[:200]
             messages = ImService.serialize_messages(rows, user_id)
             if rows:
-                latest_id = max(latest_id, rows[-1].id)
+                last_returned_id = rows[-1].id
         elif conv_ids and init and after_id == 0:
             # 登录初始化时返回未读的他人消息，用于前端恢复/弹出未处理的消息提醒
             unread_conds = [
@@ -648,9 +650,14 @@ class ImService:
             messages = ImService.serialize_messages(rows, user_id)
             has_more = len(rows) >= 200
 
-        conversations = ImService.list_conversations(user_id)
+        conversations = ImService.list_conversations(user_id) if include_conversations else []
         unread_total = sum(c['unread_count'] for c in conversations)
-        cursor = max(after_id, latest_id) if (init or messages or has_more) else latest_id
+        # 游标只推进到本次实际返回的最后一条消息；还有更多时不能直接跳到全局最新 ID，
+        # 否则中间未拉取的消息会被永久跳过。
+        if has_more and last_returned_id:
+            cursor = last_returned_id
+        else:
+            cursor = max(after_id, latest_id, last_returned_id)
         return {
             'cursor': cursor,
             'has_more': has_more,

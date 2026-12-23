@@ -9,6 +9,9 @@ let reconnectTimer = null
 let eventSource = null
 let started = false
 let visibilityHandler = null
+let sseWatchdogTimer = null
+let sseLastActivity = 0
+let sseStalePolls = 0
 
 export const useImStore = defineStore('im', () => {
   const settings = ref({
@@ -175,7 +178,18 @@ export const useImStore = defineStore('im', () => {
     try {
       const res = await api.im.getMessages(convId, { limit: 40 })
       const data = res.data || {}
-      messagesMap.value = { ...messagesMap.value, [convId]: data.messages || [] }
+      const fetched = data.messages || []
+      const existing = messagesMap.value[convId] || []
+      // 加载期间通过实时通道到达的新消息不能被覆盖丢失
+      let merged = fetched
+      if (fetched.length && existing.length) {
+        const lastFetchedId = fetched[fetched.length - 1].id
+        const newer = existing.filter(m => m.id > lastFetchedId)
+        if (newer.length) merged = [...fetched, ...newer]
+      } else if (!fetched.length && existing.length) {
+        merged = existing
+      }
+      messagesMap.value = { ...messagesMap.value, [convId]: merged }
       hasMoreMap.value = { ...hasMoreMap.value, [convId]: !!data.has_more }
       if (data.conversation) upsertConversation(data.conversation)
     } catch {} finally {
@@ -217,7 +231,13 @@ export const useImStore = defineStore('im', () => {
   function appendMessage(convId, msg) {
     if (!msg) return
     const list = messagesMap.value[convId]
-    if (!list) return
+    if (!list) {
+      // 当前会话尚未完成首次加载时，先放入实时消息，loadMessages 会合并去重
+      if (convId === activeId.value) {
+        messagesMap.value = { ...messagesMap.value, [convId]: [msg] }
+      }
+      return
+    }
     if (list.some(m => m.id === msg.id)) return
     messagesMap.value = { ...messagesMap.value, [convId]: [...list, msg] }
   }
@@ -479,6 +499,32 @@ export const useImStore = defineStore('im', () => {
     } catch {}
   }
 
+  function clearSseWatchdog() {
+    if (sseWatchdogTimer) {
+      clearInterval(sseWatchdogTimer)
+      sseWatchdogTimer = null
+    }
+  }
+
+  function ensureSseWatchdog() {
+    clearSseWatchdog()
+    sseWatchdogTimer = setInterval(async () => {
+      if (connectedMode.value !== 'sse' || document.hidden) return
+      const silent = Date.now() - sseLastActivity
+      if (silent < 8000) {
+        sseStalePolls = 0
+        return
+      }
+      // SSE 长时间没有任何事件（可能被代理缓冲或连接僵死）：立即 HTTP 轮询兜底
+      await pollOnce()
+      sseStalePolls += 1
+      if (sseStalePolls >= 2) {
+        // 连续两次静默：直接降级为轮询模式，保证消息不再依赖刷新
+        startPollingFallback()
+      }
+    }, 4000)
+  }
+
   function stopRealtime() {
     if (pollTimer) {
       clearTimeout(pollTimer)
@@ -488,6 +534,7 @@ export const useImStore = defineStore('im', () => {
       clearTimeout(reconnectTimer)
       reconnectTimer = null
     }
+    clearSseWatchdog()
     if (eventSource) {
       try { eventSource.close() } catch {}
       eventSource = null
@@ -506,11 +553,26 @@ export const useImStore = defineStore('im', () => {
   function startPollingFallback() {
     if (connectedMode.value === 'off') return
     connectedMode.value = 'poll'
+    clearSseWatchdog()
+    sseStalePolls = 0
     if (eventSource) {
       try { eventSource.close() } catch {}
       eventSource = null
     }
     schedulePoll()
+  }
+
+  function applyRealtimePayload(payload) {
+    if (!payload) return
+    if (payload.cursor) cursor.value = Math.max(cursor.value, payload.cursor)
+    if (payload.type === 'messages') {
+      handleIncomingMessages(payload.messages || [], payload.conversations || [])
+    } else if (payload.type === 'update') {
+      if (Array.isArray(payload.conversations)) setConversations(payload.conversations)
+      if (Array.isArray(payload.messages) && payload.messages.length) {
+        handleIncomingMessages(payload.messages, null)
+      }
+    }
   }
 
   function startRealtime() {
@@ -521,15 +583,20 @@ export const useImStore = defineStore('im', () => {
       return
     }
     connectedMode.value = 'sse'
+    sseLastActivity = Date.now()
+    sseStalePolls = 0
     try {
       eventSource = new EventSource(api.im.streamUrl(cursor.value, activeId.value || undefined))
+      eventSource.onopen = () => {
+        sseLastActivity = Date.now()
+      }
       eventSource.onmessage = (event) => {
+        // 收到任何事件（含心跳）都说明 SSE 通道真实可用
+        sseLastActivity = Date.now()
+        sseStalePolls = 0
         try {
           const payload = JSON.parse(event.data || '{}')
-          if (payload.type === 'messages') {
-            if (payload.cursor) cursor.value = Math.max(cursor.value, payload.cursor)
-            handleIncomingMessages(payload.messages || [], payload.conversations || [])
-          }
+          applyRealtimePayload(payload)
         } catch {}
       }
       eventSource.onerror = () => {
@@ -548,6 +615,7 @@ export const useImStore = defineStore('im', () => {
           startRealtime()
         }
       })
+      ensureSseWatchdog()
     } catch {
       startPollingFallback()
     }
@@ -592,6 +660,11 @@ export const useImStore = defineStore('im', () => {
           if (pollTimer) { clearTimeout(pollTimer); pollTimer = null }
         } else if (connectedMode.value === 'poll' && !pollTimer) {
           pollOnce().then(() => schedulePoll())
+        } else if (connectedMode.value === 'sse') {
+          // 切回前台立即补拉一次，避免后台标签页定时器被节流漏消息
+          sseLastActivity = Date.now()
+          sseStalePolls = 0
+          pollOnce()
         }
         updateTitle()
       }
